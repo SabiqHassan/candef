@@ -2,14 +2,20 @@
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
-import { ApiTriageJudge, BudgetExceeded, estimateCost, FakeClient, anthropicClient } from "./api";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  ApiTriageJudge,
+  BudgetExceeded,
+  estimateCost,
+  anthropicClient,
+  type ModelClient,
+} from "./api";
 import { ingestMarkdown, ingestReport } from "./ingestMd";
 import { parseKeysFile, runPool } from "./pool";
 import { existsSync } from "node:fs";
 import { chunkStatus, exportChunks, importVerdicts } from "./manual";
 import { ProfileBuilder } from "./profiles";
-import { safetyNetSignals, weakNotes } from "./signals";
+import { safetyNetSignals } from "./signals";
 import {
   finalise,
   formatProfile,
@@ -102,6 +108,123 @@ describe("profiles", () => {
     expect(profiles[0]!.contractCount).toBe(1);
   });
 
+  const changed = (o: Record<string, string>) =>
+    contract({ procurement_id: "W1", reporting_period: "2022-2023-Q1", ...o });
+
+  it("counts an amended contract once, at its newest total", () => {
+    const rows = [
+      changed({ contract_value: "8000", reference_number: "C-1" }),
+      changed({
+        contract_value: "9700",
+        reporting_period: "2024-2025-Q4",
+        reference_number: "C-3",
+      }),
+      changed({
+        contract_value: "12000",
+        reporting_period: "2024-2025-Q1",
+        reference_number: "C-2",
+      }),
+      // The same number at another department is another contract.
+      changed({ contract_value: "50", owner_org: "tc", owner_org_title: "Transport Canada" }),
+    ];
+    const { profiles } = build([grant({})], rows);
+    expect(profiles).toHaveLength(1);
+    expect(profiles[0]).toMatchObject({
+      contractCount: 2,
+      contractValue: 9750,
+      dndContractValue: 9700,
+    });
+    expect(profiles[0]!.lines.find((l) => l.ownerOrg === "dnd-mdn")!.ref).toBe("C-3");
+  });
+
+  it("orders old rows without a reporting period by the period in their reference", () => {
+    const { profiles } = build(
+      [],
+      [
+        changed({
+          contract_value: "900",
+          reporting_period: "",
+          reference_number: "C-2011-2012-Q3-9",
+        }),
+        changed({
+          contract_value: "100",
+          reporting_period: "",
+          reference_number: "C-2010-2011-Q1-1",
+        }),
+      ],
+    );
+    expect(profiles[0]!.contractValue).toBe(900);
+  });
+
+  it("keeps one contract in one profile when some of its rows have no postal code", () => {
+    const { profiles } = build(
+      [grant({})],
+      [
+        changed({ vendor_postal_code: "K1N", contract_value: "8000" }),
+        changed({
+          vendor_postal_code: "NA",
+          contract_value: "9000",
+          reporting_period: "2024-2025-Q1",
+        }),
+      ],
+    );
+    expect(profiles).toHaveLength(1);
+    expect(profiles[0]).toMatchObject({ businessNumber: "123456789", contractValue: 9000 });
+  });
+
+  it("gives a contract whose vendor changed to the newest vendor only", () => {
+    const { profiles } = build(
+      [grant({})],
+      [
+        changed({ contract_value: "8000" }),
+        changed({
+          vendor_name: "Bravo Systems Inc.",
+          contract_value: "9000",
+          reporting_period: "2024-2025-Q1",
+        }),
+      ],
+    );
+    const values = Object.fromEntries(profiles.map((p) => [p.name, p.contractValue]));
+    expect(values).toEqual({ "Acme Drones Inc.": 0, "Bravo Systems Inc.": 9000 });
+  });
+
+  it("links a contract to the company with a business number when a grant without one also fits", () => {
+    const { profiles, stats } = build(
+      [
+        grant({}),
+        grant({ recipient_business_number: "", recipient_city: "OTTAWA", ref_number: "R9" }),
+      ],
+      [contract({})],
+    );
+    expect(stats.contractsLinked).toBe(1);
+    expect(profiles.find((p) => p.businessNumber)!.contractValue).toBe(5000);
+  });
+
+  it("never loses a contract that fits two companies: it gets its own profile", () => {
+    const { profiles } = build(
+      [grant({}), grant({ recipient_business_number: "987654321RC0001", ref_number: "R9" })],
+      [contract({})],
+    );
+    expect(profiles.map((p) => [p.businessNumber, p.contractValue]).sort()).toEqual(
+      [
+        [null, 5000],
+        ["123456789", 0],
+        ["987654321", 0],
+      ].sort(),
+    );
+  });
+
+  it("dates a company from its first contract row, however many contracts it has", () => {
+    const many = Array.from({ length: 50 }, (_, i) =>
+      contract({ contract_date: `${1975 + i}-01-01`, reference_number: `C-${i}` }),
+    );
+    expect(build([], many).profiles[0]).toMatchObject({
+      contractCount: 50,
+      firstDate: "1975-01-01",
+      lastDate: "2024-01-01",
+    });
+  });
+
   it("creates a profile for a vendor that has contracts but no grants", () => {
     const { profiles } = build([], [contract({ vendor_name: "Contract Only Ltd." })]);
     expect(profiles).toHaveLength(1);
@@ -136,19 +259,18 @@ describe("safety net (never subtract)", () => {
     expect(safetyNetSignals(plain)).toEqual([]);
     // Small companies matter: a tiny National Defence contract still counts by default.
     expect(safetyNetSignals(smallDnd)).toContain("National Defence contract");
-    // A reader may tighten a list explicitly; that is an option, never the default.
-    expect(safetyNetSignals(smallDnd, undefined, { dndContractMinTotal: 1000 })).toEqual([]);
-    expect(weakNotes(smallDnd, { dndContractMinTotal: 1000 })[0]).toMatch(/totalling/);
-    expect(safetyNetSignals(plain, { businessNumbers: new Set(["123456789"]) })).toContain(
+    expect(safetyNetSignals(plain, new Set(["123456789"]))).toContain(
       "already a CANDEF organization",
     );
   });
 
   it("a 'no' never removes a company with a signal, but removes one without", () => {
-    expect(finalise(withDnd, "no", "x", "t").status).toBe("kept_by_safety_net");
-    expect(finalise(plain, "no", "x", "t").status).toBe("out");
-    expect(finalise(plain, "unsure", "x", "t").status).toBe("in");
-    expect(finalise(plain, "yes", "x", "t").status).toBe("in");
+    expect(finalise(withDnd, { verdict: "no", reason: "x" }, "t").status).toBe(
+      "kept_by_safety_net",
+    );
+    expect(finalise(plain, { verdict: "no", reason: "x" }, "t").status).toBe("out");
+    expect(finalise(plain, { verdict: "unsure", reason: "x" }, "t").status).toBe("in");
+    expect(finalise(plain, { verdict: "yes", reason: "x" }, "t").status).toBe("in");
   });
 });
 
@@ -244,18 +366,25 @@ describe("api judge", () => {
   ).profiles;
   const answer = (user: string) =>
     [...user.matchAll(/^\[(\d{3})\]/gm)].map((m) => `${m[1]} | no | nothing`).join("\n");
+  /** Answers every company with "no" and counts usage by text length. */
+  const client: ModelClient = {
+    complete: async ({ system, user }) => ({
+      text: answer(user),
+      inputTokens: Math.ceil((system + user).length / 3.5),
+      outputTokens: Math.ceil(answer(user).length / 3.5),
+    }),
+  };
 
   it("judges through a client and meters the spend", async () => {
-    const client = new FakeClient(answer);
     const judge = new ApiTriageJudge(client, "claude-haiku-5-5", 5);
     const r = await runTriage(profiles, judge, { batchSize: 3 });
-    expect(client.calls).toBe(2);
+    expect(judge.calls).toBe(2);
     expect(judge.spentUsd).toBeGreaterThan(0);
     expect(r.every((x) => x.verdict === "no")).toBe(true);
   });
 
   it("stops before a batch that could pass the spending cap", async () => {
-    const judge = new ApiTriageJudge(new FakeClient(answer), "claude-haiku-5-5", 0.000001);
+    const judge = new ApiTriageJudge(client, "claude-haiku-5-5", 0.000001);
     await expect(runTriage(profiles, judge, { batchSize: 3 })).rejects.toBeInstanceOf(
       BudgetExceeded,
     );
@@ -263,8 +392,8 @@ describe("api judge", () => {
   });
 
   it("requires a positive cap and a known model", () => {
-    expect(() => new ApiTriageJudge(new FakeClient(answer), "claude-haiku-5-5", 0)).toThrow();
-    expect(() => new ApiTriageJudge(new FakeClient(answer), "gpt-x", 5)).toThrow();
+    expect(() => new ApiTriageJudge(client, "claude-haiku-5-5", 0)).toThrow();
+    expect(() => new ApiTriageJudge(client, "gpt-x", 5)).toThrow();
   });
 
   it("the real client refuses without a key, before any network access", async () => {
@@ -359,7 +488,7 @@ describe("helpers", () => {
   });
   it("reports counts", () => {
     const p = build([grant({})], []).profiles[0]!;
-    expect(reportText([finalise(p, "yes", "r", "t")])).toMatch(/1 companies/);
+    expect(reportText([finalise(p, { verdict: "yes", reason: "r" }, "t")])).toMatch(/1 companies/);
   });
 });
 
@@ -505,15 +634,20 @@ describe("provider pool", () => {
     keyEnv: `K_${name}`,
   });
   const keys = { K_a: SECRET, K_b: SECRET + "b" };
+  /** Runs the pool over a fake network. */
+  const run = (
+    dir: string,
+    providers: ReturnType<typeof cfg>[],
+    fetcher: (url: string, init: RequestInit) => Promise<Response>,
+  ) => {
+    vi.stubGlobal("fetch", fetcher);
+    return runPool({ dir, providers, keys });
+  };
+  afterEach(() => vi.unstubAllGlobals());
 
   it("completes all chunks across providers, validates, and never writes the key", async () => {
     const dir = await chunkDir([3, 3, 2, 3]);
-    const s = await runPool({
-      dir,
-      providers: [cfg("a"), cfg("b")],
-      keys,
-      fetcher: async (_u, init) => reply(answer(userOf(init))),
-    });
+    const s = await run(dir, [cfg("a"), cfg("b")], async (_u, init) => reply(answer(userOf(init))));
     expect(s.done).toBe(4);
     expect(s.failed).toEqual([]);
     expect(await readFile(join(dir, "verdicts-003.txt"), "utf8")).toBe(
@@ -528,15 +662,10 @@ describe("provider pool", () => {
   it("retries a chunk with a dropped line and accepts a good answer", async () => {
     const dir = await chunkDir([3]);
     let calls = 0;
-    const s = await runPool({
-      dir,
-      providers: [cfg("a")],
-      keys,
-      fetcher: async (_u, init) => {
-        calls++;
-        const text = answer(userOf(init));
-        return reply(calls === 1 ? text.split("\n").slice(0, 2).join("\n") : text);
-      },
+    const s = await run(dir, [cfg("a")], async (_u, init) => {
+      calls++;
+      const text = answer(userOf(init));
+      return reply(calls === 1 ? text.split("\n").slice(0, 2).join("\n") : text);
     });
     expect(calls).toBe(2);
     expect(s.done).toBe(1);
@@ -546,19 +675,14 @@ describe("provider pool", () => {
   it("waits out a rate limit, and disables a provider whose key is refused", async () => {
     const dir = await chunkDir([2, 2]);
     let limited = false;
-    const s = await runPool({
-      dir,
-      providers: [cfg("a"), cfg("b")],
-      keys,
-      fetcher: async (_u, init) => {
-        const auth = (init.headers as Record<string, string>).authorization;
-        if (auth?.includes("SECRET-123b")) return reply("", 401);
-        if (!limited) {
-          limited = true;
-          return reply("", 429, { "retry-after": "0.05" });
-        }
-        return reply(answer(userOf(init)));
-      },
+    const s = await run(dir, [cfg("a"), cfg("b")], async (_u, init) => {
+      const auth = (init.headers as Record<string, string>).authorization;
+      if (auth?.includes("SECRET-123b")) return reply("", 401);
+      if (!limited) {
+        limited = true;
+        return reply("", 429, { "retry-after": "0.05" });
+      }
+      return reply(answer(userOf(init)));
     });
     expect(s.done).toBe(2);
     expect(s.providers.b!.disabled).toContain("refused");
@@ -569,15 +693,10 @@ describe("provider pool", () => {
     const dir = await chunkDir([2, 2, 2]);
     await writeFile(join(dir, "verdicts-001.txt"), "001 | no | x\n002 | no | x\n");
     let calls = 0;
-    const s = await runPool({
-      dir,
-      providers: [cfg("a")],
-      keys,
-      fetcher: async (_u, init) => {
-        calls++;
-        await writeFile(join(dir, "STOP"), "");
-        return reply(answer(userOf(init)));
-      },
+    const s = await run(dir, [cfg("a")], async (_u, init) => {
+      calls++;
+      await writeFile(join(dir, "STOP"), "");
+      return reply(answer(userOf(init)));
     });
     expect(calls).toBe(1);
     expect(s.stopped).toBe(true);
@@ -586,18 +705,14 @@ describe("provider pool", () => {
 
   it("marks a chunk failed after repeated bad answers", async () => {
     const dir = await chunkDir([2]);
-    const s = await runPool({
-      dir,
-      providers: [cfg("a")],
-      keys,
-      maxAttemptsPerChunk: 2,
-      fetcher: async () => reply("nonsense"),
-    });
+    const s = await run(dir, [cfg("a")], async () => reply("nonsense"));
     expect(s.failed).toEqual(["chunk-001.txt"]);
     expect(s.done).toBe(0);
   });
 
   it("parses a keys file", () => {
     expect(parseKeysFile('# c\nA=1\n B = "two" \n\nbad\n')).toEqual({ A: "1", B: "two" });
+    // Notepad and PowerShell put a byte-order mark at the start of a file.
+    expect(parseKeysFile("\uFEFFA=1")).toEqual({ A: "1" });
   });
 });

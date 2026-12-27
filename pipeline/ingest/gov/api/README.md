@@ -85,8 +85,7 @@ package. Pages sort by `_id`, with a period prefix for new-rows, and use offsets
 and the API `total`. Changed totals, repeated IDs, missing selected cells and empty
 premature pages fail. Offset scans are not transactional snapshots: a constant
 total cannot rule out concurrent replacement/deletion. Rerun against a stable API
-and reconcile with a later dated file. The client also exposes exact scalar/list
-field filters; filters do not normalize a remote text column.
+and reconcile with a later dated file.
 
 ## Period discovery and lookup limits
 
@@ -139,14 +138,5 @@ Never treat an API hash as a fingerprint of a downloaded evidence file.
 ## Verification
 
 Unit tests use only fictional fixtures and injected HTTP/search clients, with no
-network. The owner-only smoke script fetches metadata and zero rows:
-
-```powershell
-$env:CANDEF_LIVE_API = '1'
-npx.cmd tsx pipeline/ingest/gov/api/live-smoke.ts --terms-reviewed
-Remove-Item Env:CANDEF_LIVE_API
-```
-
-Without the flag the smoke script skips; with `CI` set it refuses live access.
-The implementation agent did not run it live. Stop on refusal and resolve access
-with the data publisher; do not try another route around the refusal.
+network. If the live site refuses access, resolve it with the data publisher; do not
+try another route around the refusal.

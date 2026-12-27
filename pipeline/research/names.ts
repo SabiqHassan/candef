@@ -41,14 +41,13 @@ export function canonicalText(raw: string): string {
     .replace(/&/g, " AND ")
     .replace(/['’`]/g, "")
     .replace(/[^A-Z0-9]+/g, " ")
-    .trim()
-    .replace(/\s+/g, " ");
+    .trim();
 }
 
 /** Exact-match key for one name: canonical text without trailing legal-form tokens or a leading "THE". */
 export function nameKey(raw: string): string {
   const tokens = canonicalText(raw).split(" ").filter(Boolean);
-  while (tokens.length > 1 && LEGAL_SUFFIXES.has(tokens[tokens.length - 1]!)) tokens.pop();
+  while (tokens.length > 1 && LEGAL_SUFFIXES.has(tokens.at(-1)!)) tokens.pop();
   if (tokens.length > 1 && tokens[0] === "THE") tokens.shift();
   return tokens.join(" ");
 }
@@ -58,17 +57,10 @@ export function nameKey(raw: string): string {
  * "English|French"; each side is a variant.
  */
 export function nameKeys(raw: string): string[] {
-  return [
-    ...new Set(
-      raw
-        .split("|")
-        // A trailing or inline parenthetical is often a trade name or abbreviation ("… Inc. (GSTS)");
-        // the name without it is a second variant, never a replacement.
-        .flatMap((part) => (part.includes("(") ? [part, part.replace(/\([^)]*\)/g, " ")] : [part]))
-        .map((part) => nameKey(part))
-        .filter(Boolean),
-    ),
-  ];
+  // A trailing or inline parenthetical is often a trade name or abbreviation ("… Inc. (GSTS)");
+  // the name without it is a second variant, never a replacement.
+  const variants = raw.split("|").flatMap((part) => [part, part.replace(/\([^)]*\)/g, " ")]);
+  return [...new Set(variants.map(nameKey).filter(Boolean))];
 }
 
 /**
@@ -76,21 +68,20 @@ export function nameKeys(raw: string): string[] {
  * award to a group; it must never be attributed to a single member automatically.
  */
 export function isConsortiumName(raw: string): boolean {
-  const t = canonicalText(raw);
-  if (
-    /\b(JOINT VENTURE|JV|CONSORTIUM|COENTREPRISE|IN PARTNERSHIP WITH|EN PARTENARIAT AVEC)\b/.test(t)
-  )
-    return true;
-  // "A Inc. and B Ltd.": two legal-form tokens joined by AND indicate two parties.
-  const parts = t.split(/\bAND\b/);
-  const withSuffix = parts.filter((p) =>
-    p
-      .trim()
-      .split(" ")
-      .some((tok) => LEGAL_SUFFIXES.has(tok) && tok !== "CO" && tok !== "COMPANY"),
-  );
-  return withSuffix.length >= 2;
+  // "Alpha & Beta Inc.|Alpha & Beta Inc." is one company written twice (English|French), not two
+  // parties, so each side of the "|" is judged on its own.
+  return raw.split("|").some((side) => {
+    const name = canonicalText(side);
+    // "A Inc. and B Ltd.": two legal-form tokens joined by AND indicate two parties.
+    const parties = name
+      .split(/\bAND\b/)
+      .filter((p) => p.split(" ").some((t) => LEGAL_SUFFIXES.has(t) && !/^CO(MPANY)?$/.test(t)));
+    return parties.length >= 2 || JOINT.test(name);
+  });
 }
+
+const JOINT =
+  /\b(JOINT VENTURE|JV|CONSORTIUM|COENTREPRISE|IN PARTNERSHIP WITH|EN PARTENARIAT AVEC)\b/;
 
 /**
  * Canada Revenue Agency business number: the 9-digit root, or null when malformed or a placeholder.
@@ -100,15 +91,12 @@ export function isConsortiumName(raw: string): boolean {
  * tie unrelated recipients together.
  */
 export function businessNumberRoot(raw: string | null | undefined): string | null {
-  if (!raw) return null;
-  const value = raw.trim().toUpperCase().replace(/[ -]/g, "");
-  const root = /^(\d{9})(?:[A-Z]{2}\d{4})?$/.exec(value)?.[1] ?? null;
+  const value = raw?.trim().toUpperCase().replace(/[ -]/g, "") ?? "";
+  const root = /^(\d{9})(?:[A-Z]{2}\d{4})?$/.exec(value)?.[1];
   return root && !/^(\d)\1{8}$/.test(root) ? root : null;
 }
 
 /** Forward sortation area (first 3 characters of a Canadian postal code), or null. */
 export function postalFsa(raw: string | null | undefined): string | null {
-  if (!raw) return null;
-  const t = raw.toUpperCase().replace(/\s+/g, "");
-  return /^[A-Z]\d[A-Z]/.test(t) ? t.slice(0, 3) : null;
+  return /^[A-Z]\d[A-Z]/.exec(raw?.toUpperCase().replace(/\s+/g, "") ?? "")?.[0] ?? null;
 }

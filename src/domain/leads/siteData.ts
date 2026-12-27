@@ -1,42 +1,49 @@
 /**
- * Zod schemas for the lead-search data file. Used when the file is written (pipeline) and in tests;
- * NOT imported by the site (see siteTypes.ts). The `satisfies` lines make the compiler prove the
- * schemas and the plain types describe the same data.
+ * The static data behind the site's lead search, as the page holds it once everything has loaded
+ * (packed.ts says how it is stored in files). It is checked against these schemas when it is
+ * written. The site imports only the types: zod evaluates code at start-up, which the site's
+ * content-security policy forbids.
+ *
+ * Leads are UNVERIFIED lines from public government data; nothing here is a CANDEF fact, and
+ * nothing here comes from `research/`.
  */
 import { z } from "zod";
-import {
-  LEADS_FILE_VERSION,
-  LEADS_LABEL,
-  type LeadsFile as LeadsFileType,
-  type SiteLead as SiteLeadType,
-  type SiteLine as SiteLineType,
-} from "./siteTypes";
+import { LeadTier } from "./query";
+import { LEADS_FILE_VERSION, LEADS_LABEL } from "./siteTypes";
 import { TAG_IDS } from "./vocabulary";
 
-export { LEADS_FILE_VERSION, LEADS_LABEL, recordUrl, RULE_TEXT, ruleText } from "./siteTypes";
+const tags = z.array(z.enum(TAG_IDS));
+const names = z.array(z.string());
 
-export const SiteLineSchema = z.object({
+const SiteLine = z.object({
   kind: z.enum(["grant", "contract"]),
   date: z.string(),
   department: z.string(),
+  /** Department code in the open-data portal (for example dnd-mdn); used to link the record. */
   ownerOrg: z.string(),
+  /** Grants: the programme. Contracts: empty (the category is in `description`). */
   programme: z.string(),
   title: z.string(),
+  /** Grants: the project description. Contracts: the goods or services category. Trimmed. */
   description: z.string(),
   value: z.number(),
   ref: z.string(),
-  tags: z.array(z.enum(TAG_IDS)),
-}) satisfies z.ZodType<SiteLineType>;
+  /** Topic tags this row supports (precomputed; the keyword lists stay in the pipeline). */
+  tags,
+});
+export type SiteLine = z.infer<typeof SiteLine>;
 
-export const SiteLeadSchema = z.object({
+const SiteLead = z.object({
   key: z.string(),
   name: z.string(),
-  otherNames: z.array(z.string()),
+  otherNames: names,
   businessNumber: z.string().nullable(),
-  cities: z.array(z.string()),
-  provinces: z.array(z.string()),
-  tier: z.enum(["A", "B", "C", "D"]),
-  tags: z.array(z.enum(TAG_IDS)),
+  cities: names,
+  /** Two-letter province or territory codes; contract-only vendors have none. */
+  provinces: names,
+  tier: LeadTier,
+  tags,
+  /** First and last appearance in government data. NOT the founding date. */
   firstDate: z.string().nullable(),
   lastDate: z.string().nullable(),
   firstGrantDate: z.string().nullable(),
@@ -48,24 +55,31 @@ export const SiteLeadSchema = z.object({
   contractValue: z.number(),
   dndContractValue: z.number(),
   csaValue: z.number(),
+  /** The triage judge's one-line reason (an AI judgement, shown as such). */
   reason: z.string(),
   judgeSaidNo: z.boolean(),
+  /** Tier rules that fired; `line` indexes `lines` (null for company-level rules). */
   tierEvidence: z.array(z.object({ rule: z.string(), line: z.number().nullable() })),
-  lines: z.array(SiteLineSchema),
-}) satisfies z.ZodType<SiteLeadType>;
+  /** The stored government rows behind the lead (at most ten; the company may have more). */
+  lines: z.array(SiteLine),
+});
+export type SiteLead = z.infer<typeof SiteLead>;
 
 export const LeadsFileSchema = z.object({
   format: z.literal("candef-leads"),
   version: z.literal(LEADS_FILE_VERSION),
   label: z.literal(LEADS_LABEL),
   meta: z.object({
+    /** The government data release the leads were built from (YYYY-MM-DD). */
     dataDate: z.string(),
     generatedAt: z.string(),
-    tiers: z.array(z.enum(["A", "B", "C", "D"])),
+    tiers: z.array(LeadTier),
     count: z.number(),
+    /** Fictional demonstration data (the demo build); never real companies. */
     isDemo: z.boolean(),
-    sources: z.array(z.string()),
+    sources: names,
     licence: z.string(),
   }),
-  leads: z.array(SiteLeadSchema),
-}) satisfies z.ZodType<LeadsFileType>;
+  leads: z.array(SiteLead),
+});
+export type LeadsFile = z.infer<typeof LeadsFileSchema>;

@@ -21,25 +21,22 @@ export interface TimeFilter {
   year: number;
 }
 
-export type EntryStatus = "in" | "out" | "undated" | "no_end";
+/** Why a record is shown or left out, most specific reason last. */
+const STATUSES = ["out", "undated", "no_end", "in"] as const;
+type EntryStatus = (typeof STATUSES)[number];
 
 /** The calendar year of a partial ISO date, or null. */
 export function yearOf(date: string | null | undefined): number | null {
-  const m = date ? /^(\d{4})(?:-|$)/.exec(date) : null;
-  return m ? Number(m[1]) : null;
+  const year = /^(\d{4})(?:-|$)/.exec(date ?? "")?.[1];
+  return year === undefined ? null : Number(year);
 }
 
-function earliest(dates: (string | null | undefined)[]): string | null {
-  const known = dates.filter((d): d is string => !!d && yearOf(d) !== null);
-  // Partial ISO dates of the same year order correctly as strings; across precisions the year
-  // decides, which is all the filter uses.
-  return known.length ? known.reduce((a, b) => (b < a ? b : a)) : null;
-}
-
-function latest(dates: (string | null | undefined)[]): string | null {
-  const known = dates.filter((d): d is string => !!d && yearOf(d) !== null);
-  return known.length ? known.reduce((a, b) => (b > a ? b : a)) : null;
-}
+/**
+ * The recorded dates, earliest first. Partial ISO dates of the same year order correctly as
+ * strings; across precisions the year decides, which is all the filter uses.
+ */
+const sorted = (dates: (string | null)[]) => dates.filter((d) => yearOf(d) !== null).sort();
+const earliest = (dates: (string | null)[]) => sorted(dates)[0] ?? null;
 
 /**
  * One investor's entry for a round: the date of the tranche(s) the source says it joined, else the
@@ -51,13 +48,12 @@ export function roundEntry(
   investorId: string,
   style: TimelineEntry["style"],
 ): TimelineEntry {
-  const participant = round.participants.find((p) => p.investorId === investorId);
-  const linked = new Set(participant?.disclosureIds ?? []);
-  const tranche = earliest(round.disclosures.filter((d) => linked.has(d.id)).map((d) => d.date));
+  const joined = round.participants.find((p) => p.investorId === investorId)?.disclosureIds;
+  const tranches = round.disclosures.filter((d) => joined?.includes(d.id));
   return {
     recordId: round.id,
     companyId: round.companyId,
-    start: tranche ?? earliest(round.disclosures.map((d) => d.date)),
+    start: earliest(tranches.map((d) => d.date)) ?? earliest(round.disclosures.map((d) => d.date)),
     end: null,
     kind: "event",
     style,
@@ -66,9 +62,8 @@ export function roundEntry(
 }
 
 /** Latest disclosed end date across an agreement's disclosure rows, or null. */
-export function agreementEnd(rows: { endOnAsStated: string | null }[]): string | null {
-  return latest(rows.map((r) => r.endOnAsStated));
-}
+export const agreementEnd = (rows: { endOnAsStated: string | null }[]): string | null =>
+  sorted(rows.map((r) => r.endOnAsStated)).at(-1) ?? null;
 
 /** An agreement's entry: disclosed start (else announcement) to the latest disclosed end date. */
 export function agreementEntry(
@@ -87,15 +82,46 @@ export function agreementEntry(
   };
 }
 
-export function entryStatus(entry: TimelineEntry, filter: TimeFilter): EntryStatus {
+/** Procurement only: the highest value behind a line. */
+const highestValue = (parts: { valueCad: number | null }[]): number | null =>
+  parts.reduce<number | null>(
+    (high, { valueCad }) => (valueCad === null ? high : Math.max(high ?? 0, valueCad)),
+    null,
+  );
+
+/** A relationship line as the records of `timeline` draw it. */
+export const recordLine = <L extends object>(
+  line: L,
+  timeline: TimelineEntry[],
+  recordIds = timeline.map((entry) => entry.recordId),
+) => ({
+  ...line,
+  recordIds,
+  style: timeline.find((entry) => entry.style === "dashed")?.style ?? ("solid" as const),
+  weight: recordIds.length,
+  valueCad: highestValue(timeline),
+  timeline,
+});
+
+/** A bundle as its member lines draw it; an award to a consortium is on several of them. */
+export const bundleLine = <L extends object>(line: L, members: GraphEdgeView[]) => ({
+  ...line,
+  recordIds: [...new Set(members.flatMap((m) => m.recordIds))],
+  style: "solid" as const,
+  weight: members.length,
+  valueCad: highestValue(members),
+  memberEdgeIds: members.map((m) => m.id),
+});
+
+export function entryStatus(entry: TimelineEntry, { mode, year }: TimeFilter): EntryStatus {
   const start = yearOf(entry.start);
   if (start === null) return "undated";
-  if (filter.mode === "began") return start <= filter.year ? "in" : "out";
-  if (entry.kind === "event") return start === filter.year ? "in" : "out";
-  if (start > filter.year) return "out";
+  if (mode === "began") return start <= year ? "in" : "out";
+  if (entry.kind === "event") return start === year ? "in" : "out";
+  if (start > year) return "out";
   const end = yearOf(entry.end);
   if (end === null) return "no_end";
-  return end >= filter.year ? "in" : "out";
+  return end >= year ? "in" : "out";
 }
 
 export interface TimeStats {
@@ -120,71 +146,43 @@ export function applyTimeFilter(
   countGrants = true,
 ): { edges: GraphEdgeView[]; stats: TimeStats | null } {
   if (!filter) return { edges, stats: null };
-  const status = new Map<string, EntryStatus>();
   // A record can sit on several lines (one per investor) with different tranche dates: it counts as
   // shown if it is shown anywhere, and is otherwise reported by its most specific reason.
-  const rank: Record<EntryStatus, number> = { in: 3, no_end: 2, undated: 1, out: 0 };
-  let counting = true;
-  const note = (id: string, s: EntryStatus) => {
-    if (!counting) return;
-    const prev = status.get(id);
-    if (prev === undefined || rank[s] > rank[prev]) status.set(id, s);
-  };
+  const reasons = new Map<string, number>();
+  const note = (recordId: string, status: EntryStatus) =>
+    reasons.set(recordId, Math.max(reasons.get(recordId) ?? 0, STATUSES.indexOf(status)));
 
   const single = new Map<string, GraphEdgeView>();
-  for (const e of edges) {
-    if (e.kind === "bundle") continue;
-    counting = countGrants || e.kind !== "grant";
-    if (!e.timeline) {
-      for (const id of e.recordIds) note(id, "undated");
-      continue;
-    }
-    const kept: TimelineEntry[] = [];
-    for (const entry of e.timeline) {
-      const s = entryStatus(entry, filter);
-      note(entry.recordId, s);
-      if (s === "in") kept.push(entry);
-    }
-    if (!kept.length) continue;
-    const recordIds = [...new Set(kept.map((k) => k.recordId))];
-    single.set(e.id, {
-      ...e,
-      recordIds,
-      weight: recordIds.length,
-      style: kept.some((k) => k.style === "dashed") ? "dashed" : "solid",
-      valueCad: e.valueCad === null ? null : Math.max(0, ...kept.map((k) => k.valueCad ?? 0)),
-      timeline: kept,
+  for (const line of edges) {
+    if (line.kind === "bundle") continue;
+    const counted = countGrants || line.kind !== "grant";
+    if (counted && !line.timeline) for (const id of line.recordIds) note(id, "undated");
+    const timeline = (line.timeline ?? []).filter((entry) => {
+      const status = entryStatus(entry, filter);
+      if (counted) note(entry.recordId, status);
+      return status === "in";
     });
+    const recordIds = [...new Set(timeline.map((entry) => entry.recordId))];
+    if (recordIds.length) single.set(line.id, recordLine(line, timeline, recordIds));
   }
 
-  const out: GraphEdgeView[] = [];
-  for (const e of edges) {
-    if (e.kind !== "bundle") {
-      const kept = single.get(e.id);
-      if (kept) out.push(kept);
-      continue;
-    }
-    const members = (e.memberEdgeIds ?? [])
-      .map((id) => single.get(id))
-      .filter((m): m is GraphEdgeView => !!m);
-    if (!members.length) continue;
-    out.push({
-      ...e,
-      recordIds: [...new Set(members.flatMap((m) => m.recordIds))],
-      memberEdgeIds: members.map((m) => m.id),
-      weight: members.length,
-      valueCad: e.valueCad === null ? null : Math.max(0, ...members.map((m) => m.valueCad ?? 0)),
-    });
-  }
+  const shown = edges.flatMap((line) => {
+    if (line.kind !== "bundle") return single.get(line.id) ?? [];
+    const members = (line.memberEdgeIds ?? []).flatMap((id) => single.get(id) ?? []);
+    return members.length ? bundleLine(line, members) : [];
+  });
 
-  const stats: TimeStats = { shown: 0, undated: 0, noEnd: 0, outside: 0 };
-  for (const s of status.values()) {
-    if (s === "in") stats.shown++;
-    else if (s === "undated") stats.undated++;
-    else if (s === "no_end") stats.noEnd++;
-    else stats.outside++;
-  }
-  return { edges: out, stats };
+  const count = (status: EntryStatus) =>
+    [...reasons.values()].filter((reason) => STATUSES[reason] === status).length;
+  return {
+    edges: shown,
+    stats: {
+      shown: count("in"),
+      undated: count("undated"),
+      noEnd: count("no_end"),
+      outside: count("out"),
+    },
+  };
 }
 
 /** First and last year the filter offers: earliest dated record to the later of the last record and the build year. */
@@ -192,13 +190,9 @@ export function timeExtent(
   edges: GraphEdgeView[],
   builtAt: string,
 ): { min: number; max: number } | null {
-  const years = edges
-    .flatMap((e) => e.timeline ?? [])
-    .map((t) => yearOf(t.start))
-    .filter((y): y is number => y !== null);
+  const years = edges.flatMap((e) => (e.timeline ?? []).flatMap((t) => yearOf(t.start) ?? []));
   if (!years.length) return null;
-  const built = yearOf(builtAt) ?? Math.max(...years);
-  return { min: Math.min(...years), max: Math.max(built, ...years) };
+  return { min: Math.min(...years), max: Math.max(...years, yearOf(builtAt) ?? 0) };
 }
 
 /** Plain-language description of a filter, for headings, status lines and screen readers. */

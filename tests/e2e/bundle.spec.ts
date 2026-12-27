@@ -61,8 +61,10 @@ test.describe("phone", () => {
       .getByRole("group", { name: "Network dimensions" })
       .getByRole("button", { name: "3D" })
       .click();
+    // The 2D map's canvas also has role=img and stays until 3D is ready, so wait for the 3D host.
+    await expect(page.getByTestId("graph-host-2d")).toHaveCount(0, { timeout: 15_000 });
     await expect(page.locator("canvas[role=img]")).toBeVisible({ timeout: 15_000 });
-    expect(more.some((u) => /three/.test(u))).toBe(true);
+    await expect.poll(() => more.some((u) => /three/.test(u)), { timeout: 15_000 }).toBe(true);
   });
 });
 

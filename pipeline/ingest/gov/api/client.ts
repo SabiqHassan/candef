@@ -1,115 +1,106 @@
+import { z, type ZodType } from "zod";
+
 const ORIGIN = "https://open.canada.ca";
 const API = `${ORIGIN}/data/en/api/3/action/`;
 // open.canada.ca/en/terms returned 404 on 2026-10-16. The client only talks to open.canada.ca, so it
 // checks the dataset licence page there (Open Government Licence - Canada; read by Claude 2026-10-16).
 // The site's general terms link to https://www.canada.ca/en/transparency/terms.html (read 2026-10-15).
-export const TERMS_URL = `${ORIGIN}/en/open-government-licence-canada`;
-export const USER_AGENT =
-  "CANDEF-GovDiscovery/1.0 (read-only research leads; no evidence ingestion)";
-export const MAX_PAGES = 100;
+const TERMS_URL = `${ORIGIN}/en/open-government-licence-canada`;
+const USER_AGENT = "CANDEF-GovDiscovery/1.0 (read-only research leads; no evidence ingestion)";
+const MAX_PAGES = 100;
+const MAX_BYTES = 16 * 1024 * 1024;
+
+const Package = z.object({
+  id: z.string(),
+  title: z.string(),
+  resources: z.array(z.object({ id: z.string(), datastore_active: z.unknown().optional() })),
+});
+const PackageSearch = z.object({
+  count: z.int().max(10),
+  results: z.array(z.object({ id: z.unknown().optional(), title: z.unknown().optional() })),
+});
+const Records = z.object({
+  records: z.array(z.record(z.string(), z.unknown())),
+  fields: z.array(z.looseObject({ id: z.string(), type: z.string() })),
+  total: z.int().nonnegative(),
+});
 export type ApiRecord = Record<string, unknown>;
-export interface Field {
-  id: string;
-  type: string;
-}
-export interface SearchResult {
-  records: ApiRecord[];
-  fields: Field[];
-  total: number;
-}
 export interface SearchOptions {
-  filters?: Record<string, string | string[]>;
+  limit: number;
+  offset?: number;
   fields?: string[];
   sort?: string;
-  offset?: number;
-  limit?: number;
-}
-export interface PageOptions extends SearchOptions {
-  maxPages?: number;
 }
 export interface SearchPort {
-  search(id: string, options: SearchOptions): Promise<SearchResult>;
+  search(id: string, options: SearchOptions): Promise<z.infer<typeof Records>>;
 }
-export interface PackageInfo {
-  id: string;
-  title: string;
-  resources: { id: string; datastore_active?: boolean }[];
+export interface MetadataPort extends SearchPort {
+  packageShow(id: string): Promise<z.infer<typeof Package>>;
 }
+export const titleKey = (title: string) => title.toLowerCase().replace(/[^a-z0-9]/g, "");
 
-/** A small REP parser: longest path match; longest agent token; equally specific groups merge. */
-export function robotsPolicy(text: string) {
-  const groups: {
-    agents: string[];
-    rules: { allow: boolean; path: string }[];
-    delays: number[];
-  }[] = [];
-  let current = {
-    agents: [] as string[],
-    rules: [] as { allow: boolean; path: string }[],
-    delays: [] as number[],
-  };
-  let directives = false;
+interface RobotsGroup {
+  agents: string[];
+  rules: { allow: boolean; path: string }[];
+  delays: number[];
+}
+function robotsGroups(text: string): RobotsGroup[] {
+  const groups: RobotsGroup[] = [];
+  let group: RobotsGroup | undefined;
+  let directives = true;
   for (const line of text.split(/\r?\n/)) {
-    const clean = line.split("#")[0]!.trim();
+    const clean = line.split("#")[0]!;
     const at = clean.indexOf(":");
     if (at < 0) continue;
-    const key = clean.slice(0, at).trim().toLowerCase(),
-      value = clean.slice(at + 1).trim();
+    const key = clean.slice(0, at).trim().toLowerCase();
+    const value = clean.slice(at + 1).trim();
     if (key === "user-agent") {
-      if (directives) {
-        groups.push(current);
-        current = { agents: [], rules: [], delays: [] };
-        directives = false;
-      }
-      current.agents.push(value.toLowerCase());
-    } else if (current.agents.length) {
-      directives = true;
-      if ((key === "allow" || key === "disallow") && value)
-        current.rules.push({ allow: key === "allow", path: value });
-      if (key === "crawl-delay") {
-        if (!/^\d+(?:\.\d+)?$/.test(value)) throw new Error("Invalid robots crawl-delay");
-        current.delays.push(Number(value) * 1000);
-      }
-      if (key === "request-rate") {
-        const rate = /^(\d+)\/(\d+)$/.exec(value);
-        if (!rate || Number(rate[1]) < 1) throw new Error("Unsupported robots request-rate");
-        current.delays.push((Number(rate[2]) * 1000) / Number(rate[1]));
-      }
+      if (!group || directives) groups.push((group = { agents: [], rules: [], delays: [] }));
+      directives = false;
+      group.agents.push(value.toLowerCase());
+      continue;
+    }
+    if (!group) continue;
+    directives = true;
+    if ((key === "allow" || key === "disallow") && value)
+      group.rules.push({ allow: key === "allow", path: value });
+    if (key === "crawl-delay") {
+      if (!/^\d+(?:\.\d+)?$/.test(value)) throw new Error("Invalid robots crawl-delay");
+      group.delays.push(Number(value) * 1000);
+    }
+    if (key === "request-rate") {
+      const rate = /^(\d+)\/(\d+)$/.exec(value);
+      if (!rate || Number(rate[1]) < 1) throw new Error("Unsupported robots request-rate");
+      group.delays.push((Number(rate[2]) * 1000) / Number(rate[1]));
     }
   }
-  groups.push(current);
-  const scored = groups.map((group) => ({
+  return groups;
+}
+function robotsPattern(path: string): RegExp {
+  const escaped = path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp("^" + escaped.replaceAll("\\*", ".*").replace(/\\\$$/, "$"));
+}
+/** A small REP parser: longest path match; longest agent token; equally specific groups merge. */
+export function robotsPolicy(text: string) {
+  const scored = robotsGroups(text).map((group) => ({
     group,
     score: Math.max(
-      -1,
-      ...group.agents.map((a) =>
-        a === "*" ? 0 : "candef-govdiscovery".includes(a) ? a.length : -1,
-      ),
+      ...group.agents.map((agent) => {
+        if (agent === "*") return 0;
+        return "candef-govdiscovery".includes(agent) ? agent.length : -1;
+      }),
     ),
   }));
-  const best = Math.max(-1, ...scored.map((g) => g.score));
-  const selected = scored.filter((g) => g.score === best && g.score >= 0).map((g) => g.group);
+  const best = Math.max(0, ...scored.map((g) => g.score));
+  const selected = scored.filter((g) => g.score === best).map((g) => g.group);
+  const length = (path: string) => path.replace(/[*$]/g, "").length;
+  const rules = selected
+    .flatMap((g) => g.rules)
+    .sort((a, b) => length(b.path) - length(a.path) || Number(b.allow) - Number(a.allow));
   return {
     delayMs: Math.max(20000, ...selected.flatMap((g) => g.delays)),
-    allowed(path: string) {
-      const matches = selected
-        .flatMap((g) => g.rules)
-        .filter((rule) => {
-          const end = rule.path.endsWith("$");
-          const raw = end ? rule.path.slice(0, -1) : rule.path;
-          const pattern = raw
-            .split("*")
-            .map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
-            .join(".*");
-          return new RegExp("^" + pattern + (end ? "$" : "")).test(path);
-        })
-        .sort(
-          (a, b) =>
-            b.path.replace(/[*$]/g, "").length - a.path.replace(/[*$]/g, "").length ||
-            Number(b.allow) - Number(a.allow),
-        );
-      return matches[0]?.allow ?? true;
-    },
+    allowed: (path: string) =>
+      rules.find((rule) => robotsPattern(rule.path).test(path))?.allow ?? true,
   };
 }
 
@@ -117,238 +108,153 @@ interface ClientOptions {
   termsReviewed: boolean;
   fetch?: typeof fetch;
   now?: () => number;
-  sleep?: (ms: number) => Promise<void>;
+  sleep?: (ms: number) => Promise<unknown>;
 }
-export class CkanClient implements SearchPort {
-  private fetcher: typeof fetch;
-  private now: () => number;
-  private sleep: (ms: number) => Promise<void>;
+export class CkanClient implements MetadataPort {
+  private readonly options: Required<ClientOptions>;
   private last = -Infinity;
-  private delay = 20000;
   private stopped = false;
-  private ready = false;
   private policy?: ReturnType<typeof robotsPolicy>;
+  private ready = false;
   private queue: Promise<unknown> = Promise.resolve();
   private pagesUsed = 0;
-  constructor(private options: ClientOptions) {
-    this.fetcher = options.fetch ?? fetch;
-    this.now = options.now ?? Date.now;
-    this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  constructor(options: ClientOptions) {
+    const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    this.options = { fetch, now: Date.now, sleep, ...options };
   }
   private stop(message: string): never {
     this.stopped = true;
     throw new Error(message);
   }
-  private async response(url: URL): Promise<string> {
-    if (this.stopped) throw new Error("Client stopped after refusal or invalid response");
-    if (url.origin !== ORIGIN || (this.policy && !this.policy.allowed(url.pathname + url.search)))
-      this.stop("Request blocked by robots policy");
-    let backoff = 0;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      await this.sleep(Math.max(0, this.last + Math.max(this.delay, backoff) - this.now()));
-      this.last = this.now();
-      let response: Response;
-      try {
-        response = await this.fetcher(url, {
-          method: "GET",
-          redirect: "manual",
-          headers: {
-            "User-Agent": USER_AGENT,
-            Accept: "application/json, text/plain;q=0.9, text/html;q=0.5",
-          },
-          signal: AbortSignal.timeout(30000),
-        });
-      } catch {
-        if (attempt === 2) throw new Error("Network request failed after three attempts");
-        backoff = 20000 * 2 ** (attempt + 1);
-        continue;
-      }
-      if ([401, 403, 429].includes(response.status)) {
-        await response.body?.cancel();
-        this.stop(`Request refused (HTTP ${response.status}); no further requests`);
-      }
-      const reader = response.body?.getReader();
-      const chunks: Uint8Array[] = [];
-      let length = 0;
-      if (reader)
-        for (;;) {
-          const chunk = await reader.read();
-          if (chunk.done) break;
-          length += chunk.value.byteLength;
-          if (length > 16 * 1024 * 1024) {
-            await reader.cancel();
-            this.stop("Response exceeds size cap");
-          }
-          chunks.push(chunk.value);
-        }
-      const body = Buffer.concat(chunks).toString("utf8");
-      if (/captcha|cf-chl-|challenge-platform|just a moment|access denied/i.test(body))
-        this.stop("Access challenge detected; no further requests");
-      if ([500, 502, 503, 504].includes(response.status) && attempt < 2) {
-        const retry = response.headers.get("retry-after");
-        const retryMs = retry
-          ? /^\d+$/.test(retry)
-            ? Number(retry) * 1000
-            : Math.max(0, Date.parse(retry) - this.now())
-          : 0;
-        backoff = Math.max(20000 * 2 ** (attempt + 1), Number.isFinite(retryMs) ? retryMs : 0);
-        continue;
-      }
-      if (!response.ok)
-        this.stop(`HTTP ${response.status}; redirects and access workarounds are disabled`);
-      return body;
+  /** One GET, spaced after the previous one; null when the connection failed. */
+  private async attempt(url: URL, wait: number): Promise<Response | null> {
+    const { fetch, now, sleep } = this.options;
+    const spacing = Math.max(this.policy?.delayMs ?? 20000, wait);
+    await sleep(Math.max(0, this.last + spacing - now()));
+    this.last = now();
+    return fetch(url, {
+      method: "GET",
+      redirect: "manual",
+      headers: {
+        "User-Agent": USER_AGENT,
+        Accept: "application/json, text/plain;q=0.9, text/html;q=0.5",
+      },
+      signal: AbortSignal.timeout(30000),
+    }).catch(() => null);
+  }
+  private async read(response: Response): Promise<string> {
+    if ([401, 403, 429].includes(response.status)) {
+      await response.body?.cancel();
+      this.stop(`Request refused (HTTP ${response.status}); no further requests`);
     }
-    throw new Error("Retry budget exhausted");
+    const chunks: Uint8Array[] = [];
+    let length = 0;
+    for await (const chunk of response.body ?? []) {
+      length += chunk.byteLength;
+      if (length > MAX_BYTES) this.stop("Response exceeds size cap");
+      chunks.push(chunk);
+    }
+    const body = Buffer.concat(chunks).toString("utf8");
+    if (/captcha|cf-chl-|challenge-platform|just a moment|access denied/i.test(body))
+      this.stop("Access challenge detected; no further requests");
+    return body;
+  }
+  private async get(url: URL): Promise<string> {
+    if (this.stopped) throw new Error("Client stopped after refusal or invalid response");
+    if (this.policy && !this.policy.allowed(url.pathname + url.search))
+      this.stop("Request blocked by robots policy");
+    let wait = 0;
+    for (let retries = 0; ; retries++) {
+      const response = await this.attempt(url, wait);
+      if (!response && retries === 2)
+        throw new Error("Network request failed after three attempts");
+      wait = 40000 * 2 ** retries;
+      if (!response) continue;
+      const body = await this.read(response);
+      if (response.ok) return body;
+      if (![500, 502, 503, 504].includes(response.status) || retries === 2)
+        this.stop(`HTTP ${response.status}; redirects and access workarounds are disabled`);
+      const retryAfter = response.headers.get("retry-after") ?? "";
+      const retryMs = /^\d+$/.test(retryAfter)
+        ? Number(retryAfter) * 1000
+        : Date.parse(retryAfter) - this.options.now();
+      wait = Math.max(wait, retryMs || 0);
+    }
   }
   private async initialize() {
     if (this.ready) return;
     if (!this.options.termsReviewed)
       throw new Error(`Owner must review ${TERMS_URL} and pass --terms-reviewed before API use`);
-    const robots = await this.response(new URL("/robots.txt", ORIGIN));
+    const robots = await this.get(new URL("/robots.txt", ORIGIN));
     if (robots.trimStart().startsWith("<")) this.stop("robots.txt returned an HTML challenge");
     this.policy = robotsPolicy(robots);
-    this.delay = this.policy.delayMs;
     // Check the actual API path before making even the terms request.
     if (!this.policy.allowed(new URL(API).pathname + "package_show"))
       this.stop("API disallowed by robots.txt");
-    await this.response(new URL(TERMS_URL));
+    await this.get(new URL(TERMS_URL));
     this.ready = true;
   }
-  private action(action: string, parameters: Record<string, unknown>): Promise<unknown> {
+  /** Calls run one after another, however they are made. */
+  private action<T>(
+    action: string,
+    parameters: Record<string, string | number | undefined>,
+    result: ZodType<T>,
+    invalid: string,
+  ): Promise<T> {
     const run = this.queue.then(async () => {
-      if (this.stopped) throw new Error("Client stopped after refusal or challenge");
       await this.initialize();
       const url = new URL(action, API);
       for (const [key, value] of Object.entries(parameters))
-        if (value !== undefined)
-          url.searchParams.set(
-            key,
-            typeof value === "object" ? JSON.stringify(value) : String(value),
-          );
-      const body = await this.response(url);
-      let data: { success?: boolean; result?: unknown };
+        if (value !== undefined) url.searchParams.set(key, String(value));
+      const body = await this.get(url);
+      let data;
       try {
-        data = JSON.parse(body) as typeof data;
+        data = JSON.parse(body);
       } catch {
-        return this.stop("Expected plain JSON; possible HTML challenge");
+        this.stop("Expected plain JSON; possible HTML challenge");
       }
-      if (!data || data.success !== true || data.result === undefined)
+      if (data?.success !== true || data.result === undefined)
         this.stop("CKAN action rejected or malformed; response body withheld");
-      return data.result;
+      const parsed = result.safeParse(data.result);
+      return parsed.success ? parsed.data : this.stop(invalid);
     });
     this.queue = run.catch(() => undefined);
     return run;
   }
-  async packageShow(id: string): Promise<PackageInfo> {
-    const data = (await this.action("package_show", { id })) as PackageInfo;
-    if (
-      !data ||
-      typeof data.id !== "string" ||
-      typeof data.title !== "string" ||
-      !Array.isArray(data.resources) ||
-      !data.resources.every((r) => r && typeof r.id === "string")
-    )
-      this.stop("Invalid package_show metadata");
-    return data;
+  packageShow(id: string) {
+    return this.action("package_show", { id }, Package, "Invalid package_show metadata");
   }
   async findPackage(title: string): Promise<string> {
-    const data = (await this.action("package_search", { q: `title:"${title}"`, rows: 10 })) as {
-      count: number;
-      results: PackageInfo[];
-    };
-    if (
-      !data ||
-      !Number.isSafeInteger(data.count) ||
-      data.count > 10 ||
-      !Array.isArray(data.results)
-    )
-      this.stop("Package discovery was ambiguous or malformed; supply a package ID");
-    const key = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
-    const matches = data.results.filter(
-      (p) => typeof p.title === "string" && typeof p.id === "string" && key(p.title) === key(title),
+    const { results } = await this.action(
+      "package_search",
+      { q: `title:"${title}"`, rows: 10 },
+      PackageSearch,
+      "Package discovery was ambiguous or malformed; supply a package ID",
     );
-    if (matches.length !== 1)
+    const [id, another] = results.flatMap((p) =>
+      typeof p.title === "string" &&
+      typeof p.id === "string" &&
+      titleKey(p.title) === titleKey(title)
+        ? [p.id]
+        : [],
+    );
+    if (id === undefined || another !== undefined)
       throw new Error("No unique exact-title package; supply a package ID from the catalogue");
-    return matches[0]!.id;
+    return id;
   }
-  async search(id: string, options: SearchOptions = {}): Promise<SearchResult> {
-    const limit = options.limit ?? 1000,
-      offset = options.offset ?? 0;
-    if (
-      !Number.isInteger(limit) ||
-      limit < 0 ||
-      limit > 1000 ||
-      !Number.isSafeInteger(offset) ||
-      offset < 0
-    )
-      throw new Error("Invalid page bounds");
+  async search(id: string, { limit, offset = 0, fields, sort }: SearchOptions) {
     if (limit > 0 && ++this.pagesUsed > MAX_PAGES)
       throw new Error("Hard page cap reached for this client run");
-    const data = (await this.action("datastore_search", {
-      resource_id: id,
-      ...options,
-      fields: options.fields?.join(","),
-      limit,
-      offset,
-    })) as SearchResult;
-    if (
-      !data ||
-      !Number.isSafeInteger(data.total) ||
-      data.total < 0 ||
-      !Array.isArray(data.records) ||
-      data.records.length > limit ||
-      !data.records.every((r) => r && typeof r === "object" && !Array.isArray(r)) ||
-      !Array.isArray(data.fields) ||
-      !data.fields.every((f) => f && typeof f.id === "string" && typeof f.type === "string")
-    )
-      this.stop("Invalid datastore_search response");
-    if (
-      options.fields &&
-      data.records.some((row) => options.fields!.some((field) => !Object.hasOwn(row, field)))
-    )
+    const invalid = "Invalid datastore_search response";
+    const data = await this.action(
+      "datastore_search",
+      { resource_id: id, fields: fields?.join(","), sort, limit, offset },
+      Records,
+      invalid,
+    );
+    if (data.records.length > limit) this.stop(invalid);
+    if (fields && data.records.some((row) => fields.some((field) => !Object.hasOwn(row, field))))
       this.stop("API row is missing a requested fingerprint field");
     return data;
   }
-  async pages(id: string, options: PageOptions = {}) {
-    const maxPages = pageBudget(options),
-      limit = options.limit ?? 1000;
-    const records: ApiRecord[] = [];
-    let total: number | null = null,
-      pages = 0;
-    while (pages < maxPages) {
-      const { maxPages: _cap, ...searchOptions } = options;
-      const page = await this.search(id, {
-        ...searchOptions,
-        offset: records.length,
-        limit,
-        sort: options.sort ?? "_id asc",
-      });
-      if (total !== null && page.total !== total)
-        throw new Error("API total changed during paging; rerun discovery");
-      total = page.total;
-      pages++;
-      records.push(...page.records);
-      if ((options.offset ?? 0) + records.length >= total)
-        return { records, total, pages, complete: true };
-      if (!page.records.length)
-        throw new Error("Empty page before total; refusing incomplete paging");
-    }
-    return { records, total, pages, complete: false };
-  }
-}
-export function pageBudget(options: PageOptions) {
-  const n = options.maxPages ?? 50,
-    size = options.limit ?? 1000;
-  if (
-    !Number.isInteger(n) ||
-    n < 1 ||
-    n > MAX_PAGES ||
-    !Number.isInteger(size) ||
-    size < 1 ||
-    size > 1000
-  )
-    throw new Error("Invalid page cap or page size (maximum 100 pages, 1000 rows)");
-  if (options.offset !== undefined && options.offset !== 0)
-    throw new Error("Discovery must start at offset zero");
-  return n;
 }

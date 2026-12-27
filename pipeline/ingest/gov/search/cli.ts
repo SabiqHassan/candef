@@ -11,233 +11,204 @@
  */
 import { createReadStream, existsSync, readdirSync } from "node:fs";
 import { mkdir, readFile } from "node:fs/promises";
-import { join, relative, resolve, sep } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { pathToFileURL } from "node:url";
-import { assertTriageOutputDir } from "../leads/triage";
-import { writeReviewOutputs } from "../output";
-import {
-  planQuery,
-  searchGrants,
-  type Candidate,
-  type QueryResult,
-  type QuerySpec,
-} from "./search";
-import { ManualJudge, TO_JUDGE, toJudgeFile, type Judgement } from "./judge";
+import { assertCacheDir, writeReviewOutputs } from "../output";
+import { markdownTable, runAsScript } from "../util";
+import { JUDGED, TO_JUDGE, readJudgements, toJudgeFile, type Judgement } from "./judge";
+import { planQuery, searchGrants } from "./search";
+import type { Candidate, QueryResult, QuerySpec } from "./search";
 
-/** Only research-cache/grant-search/<run> (or deeper); resolved through links. */
+/** Only research-cache/grant-search/<run> (or deeper). */
 export async function assertSearchOutputDir(root: string, output: string): Promise<string> {
-  const physical = await assertTriageOutputDir(root, output);
-  const cache = await assertTriageOutputDir(root, "research-cache/grant-search/x");
-  const base = resolve(cache, "..");
-  const rel = relative(base, physical);
-  if (!rel || rel.startsWith("..") || rel.split(sep)[0] === "..")
+  const physical = await assertCacheDir(root, output, "grant-search");
+  if (physical === (await assertCacheDir(root, "research-cache/grant-search")))
     throw new Error("--out must be inside research-cache/grant-search/");
   return physical;
 }
 
-const md = (s: string | null | undefined) => (s ?? "").replace(/\|/g, "\\|").replace(/\s+/g, " ");
-const money = (v: string | null) =>
-  v === null ? "original row absent" : `CA$${Number(v).toLocaleString("en-CA")}`;
+const json = (value: unknown) => JSON.stringify(value, null, 2) + "\n";
+const heading = (query: string) => query.replace(/\|/g, "\\|").replace(/\s+/g, " ");
+type Column = [header: string, valueOf: (c: Candidate) => string | null];
+const joined = (...parts: (string | null)[]) => parts.filter(Boolean).join(", ");
+function amount({ originalValue }: Candidate): string {
+  if (originalValue === null) return "original row absent";
+  return `CA$${Number(originalValue).toLocaleString("en-CA")}`;
+}
+const RANK_AND_RECIPIENT: Column[] = [
+  ["#", (c) => String(c.rank)],
+  ["Recipient (as stated)", (c) => c.recipient],
+];
+const TITLE_TO_START: Column[] = [
+  ["Title", (c) => c.title],
+  ["Original value", amount],
+  ["Start", (c) => c.startDate],
+];
+const LOCATOR: Column = ["Row locator", (c) => `\`${c.locator}\``];
+const table = (columns: Column[], candidates: Candidate[]) =>
+  markdownTable(
+    columns.map(([header]) => header),
+    candidates.map((c) => columns.map(([, valueOf]) => valueOf(c)?.replace(/\s+/g, " "))),
+    ["#", "Original value"],
+  );
 
-export function candidatesMarkdown(r: QueryResult): string {
-  const lines = [
-    `# Grant search: ${md(r.query)}`,
-    "",
-    `Leads only, never evidence. Topics: ${r.topics.join(", ")}. Filters: \`${JSON.stringify(r.filters)}\`.`,
-    `Matched ${r.counts.matched} agreements (${r.counts.titleMatches} in the title); ${r.counts.afterFilters} after filters; ${r.counts.shown} shown.`,
-    "",
-    "| # | Recipient (as stated) | Place | Department / programme | Title | Original value | Start | Recipient's first grant | Match | Row locator |",
-    "| ---: | --- | --- | --- | --- | ---: | --- | --- | --- | --- |",
-    ...r.candidates.map(
-      (c) =>
-        `| ${c.rank} | ${md(c.recipient)} | ${md([c.city, c.province, c.postalArea].filter(Boolean).join(", "))} | ${md(c.department)}: ${md(c.programme)} | ${md(c.title)} | ${money(c.originalValue)} | ${c.startDate ?? ""} | ${c.recipientFirstGrant ?? ""} | ${c.matchIn}: ${md(c.matchedTerms.join(", "))} | \`${c.locator}\` |`,
-    ),
-    "",
+function candidatesMarkdown({ query, topics, filters, counts, candidates }: QueryResult): string {
+  const columns: Column[] = [
+    ...RANK_AND_RECIPIENT,
+    ["Place", (c) => joined(c.city, c.province, c.postalArea)],
+    ["Department / programme", (c) => `${c.department}: ${c.programme}`],
+    ...TITLE_TO_START,
+    ["Recipient's first grant", (c) => c.recipientFirstGrant],
+    ["Match", (c) => `${c.matchIn}: ${c.matchedTerms.join(", ")}`],
+    LOCATOR,
   ];
-  return lines.join("\n");
+  return `# Grant search: ${heading(query)}
+
+Leads only, never evidence. Topics: ${topics.join(", ")}. Filters: \`${JSON.stringify(filters)}\`.
+Matched ${counts.matched} agreements (${counts.titleMatches} in the title); ${counts.afterFilters} after filters; ${counts.shown} shown.
+
+${table(columns, candidates)}
+`;
 }
 
-export function resultsMarkdown(
-  r: QueryResult,
-  judged: Map<string, Judgement>,
-): { markdown: string; precision: number | null; yes: number; unsure: number } {
-  const of = (c: Candidate) => judged.get(c.key)!;
-  const yes = r.candidates.filter((c) => of(c).match === "yes");
-  const unsure = r.candidates.filter((c) => of(c).match === "unsure");
-  const precision = r.candidates.length ? yes.length / r.candidates.length : null;
-  const row = (c: Candidate) =>
-    `| ${c.rank} | ${md(c.recipient)} | ${md([c.city, c.province].filter(Boolean).join(", "))} | ${md(c.title)} | ${money(c.originalValue)} | ${c.startDate ?? ""} | ${c.recipientFirstGrant ?? ""} | ${md(of(c).reason)} | \`${c.locator}\` |`;
-  const head =
-    "| # | Recipient (as stated) | Place | Title | Original value | Start | First grant | Why it matches | Row locator |\n| ---: | --- | --- | --- | ---: | --- | --- | --- | --- |";
-  const markdown = [
-    `# Grant search results: ${md(r.query)}`,
-    "",
-    "Leads only, never evidence; each needs a person to read the row and the company's own sources.",
-    `Judged ${r.candidates.length}: ${yes.length} yes, ${unsure.length} unsure, ${r.candidates.length - yes.length - unsure.length} no. Precision ${precision === null ? "n/a" : `${Math.round(precision * 100)}%`}.`,
-    "",
-    "## Matches",
-    "",
-    head,
-    ...yes.map(row),
-    "",
-    "## Unsure",
-    "",
-    head,
-    ...unsure.map(row),
-    "",
-  ].join("\n");
+function judgedResults({ query, candidates }: QueryResult, judged: Map<string, Judgement>) {
+  const judgedAs = (match: Judgement["match"]) =>
+    candidates.filter((c) => judged.get(c.key)!.match === match);
+  const yes = judgedAs("yes");
+  const unsure = judgedAs("unsure");
+  const precision = candidates.length ? yes.length / candidates.length : null;
+  const columns: Column[] = [
+    ...RANK_AND_RECIPIENT,
+    ["Place", (c) => joined(c.city, c.province)],
+    ...TITLE_TO_START,
+    ["First grant", (c) => c.recipientFirstGrant],
+    ["Why it matches", (c) => judged.get(c.key)!.reason],
+    LOCATOR,
+  ];
+  const markdown = `# Grant search results: ${heading(query)}
+
+Leads only, never evidence; each needs a person to read the row and the company's own sources.
+Judged ${candidates.length}: ${yes.length} yes, ${unsure.length} unsure, ${judgedAs("no").length} no. Precision ${precision === null ? "n/a" : `${Math.round(precision * 100)}%`}.
+
+## Matches
+
+${table(columns, yes)}
+
+## Unsure
+
+${table(columns, unsure)}
+`;
   return { markdown, precision, yes: yes.length, unsure: unsure.length };
 }
 
-function specFromFlags(v: Record<string, string | boolean | undefined>): QuerySpec {
-  const list = (s: unknown) =>
-    typeof s === "string" && s.trim() ? s.split(",").map((x) => x.trim()) : undefined;
-  const num = (s: unknown) => (typeof s === "string" && s !== "" ? Number(s) : undefined);
+const text = { type: "string" } as const;
+const options = {
+  out: text,
+  grants: { ...text, default: "research-cache/gov-data/2026-10-13/grants.csv" },
+  queries: text,
+  query: { ...text, default: "" },
+  id: { ...text, default: "query" },
+  topics: text,
+  terms: text,
+  "first-since": text,
+  "start-since": text,
+  province: text,
+  department: text,
+  programme: text,
+  min: text,
+  max: text,
+  limit: text,
+} as const;
+const parse = (args: string[]) => parseArgs({ args, options }).values;
+type Values = ReturnType<typeof parse>;
+
+function specFromFlags(flags: Values): QuerySpec {
+  const list = (value = "") =>
+    value.trim() ? value.split(",").map((item) => item.trim()) : undefined;
+  const number = (value = "") => (value === "" ? undefined : Number(value));
   return {
-    id: (v.id as string) ?? "query",
-    query: v.query as string,
-    topics: list(v.topics),
-    terms: list(v.terms),
-    limit: num(v.limit),
+    id: flags.id,
+    query: flags.query,
+    topics: list(flags.topics),
+    terms: list(flags.terms),
+    limit: number(flags.limit),
     filters: {
-      firstSince: v["first-since"] as string | undefined,
-      startSince: v["start-since"] as string | undefined,
-      provinces: list(v.province),
-      department: v.department as string | undefined,
-      programme: v.programme as string | undefined,
-      minValue: num(v.min),
-      maxValue: num(v.max),
+      firstSince: flags["first-since"],
+      startSince: flags["start-since"],
+      provinces: list(flags.province),
+      department: flags.department,
+      programme: flags.programme,
+      minValue: number(flags.min),
+      maxValue: number(flags.max),
     },
   };
 }
 
+async function writeCandidates(root: string, out: string, flags: Values): Promise<void> {
+  const specs: QuerySpec[] = flags.queries
+    ? JSON.parse(await readFile(resolve(root, flags.queries), "utf8"))
+    : [specFromFlags(flags)];
+  if (!specs.length || specs.some((spec) => !spec.query)) throw new Error("Every query needs text");
+  if (new Set(specs.map((spec) => spec.id)).size !== specs.length)
+    throw new Error("Duplicate query id");
+  const plans = specs.map(planQuery);
+  const grants = resolve(root, flags.grants);
+  const { results, stats } = await searchGrants(createReadStream(grants), plans);
+  for (const result of results) {
+    const directory = join(out, result.id);
+    await mkdir(directory, { recursive: true });
+    await writeReviewOutputs(directory, {
+      "candidates.json": json(result),
+      "candidates.md": candidatesMarkdown(result),
+      [TO_JUDGE]: json(toJudgeFile(result.query, result.candidates)),
+    });
+  }
+  const run = {
+    format: "candef-grant-search-run",
+    version: 1,
+    grants: relative(root, grants),
+    stats,
+    queries: results.map(({ id, query, topics, counts }) => ({ id, query, topics, counts })),
+  };
+  await writeReviewOutputs(out, { "run.json": json(run) });
+  console.log(JSON.stringify({ stats, counts: results.map((r) => [r.id, r.counts]) }));
+}
+
+/** Reports on every query folder with a judged file. */
+async function writeReport(out: string): Promise<void> {
+  const summary = [];
+  for (const id of readdirSync(out).sort()) {
+    const candidatesFile = join(out, id, "candidates.json");
+    const judgedFile = join(out, id, JUDGED);
+    if (!existsSync(candidatesFile) || !existsSync(judgedFile)) continue;
+    const result: QueryResult = JSON.parse(await readFile(candidatesFile, "utf8"));
+    const { query, candidates } = result;
+    const judged = await readJudgements(judgedFile, query, candidates);
+    const { markdown, precision, yes, unsure } = judgedResults(result, judged);
+    const results = candidates.map((c) => ({ ...c, judgement: judged.get(c.key) }));
+    await writeReviewOutputs(join(out, id), {
+      "results.json": json({ query, judge: "manual", precision, results }),
+      "results.md": markdown,
+    });
+    summary.push({ id, query, judged: candidates.length, yes, unsure, precision });
+  }
+  await writeReviewOutputs(out, { "summary.json": json(summary) });
+  console.log(JSON.stringify(summary));
+}
+
 export async function runGrantSearch(args: string[], root = process.cwd()): Promise<number> {
   const [command, ...rest] = args;
-  const { values } = parseArgs({
-    args: rest,
-    options: {
-      out: { type: "string" },
-      grants: { type: "string", default: "research-cache/gov-data/2026-10-13/grants.csv" },
-      queries: { type: "string" },
-      query: { type: "string" },
-      id: { type: "string" },
-      topics: { type: "string" },
-      terms: { type: "string" },
-      "first-since": { type: "string" },
-      "start-since": { type: "string" },
-      province: { type: "string" },
-      department: { type: "string" },
-      programme: { type: "string" },
-      min: { type: "string" },
-      max: { type: "string" },
-      limit: { type: "string" },
-    },
-    strict: true,
-  });
-  if (!values.out || (command !== "candidates" && command !== "report")) {
+  const flags = parse(rest);
+  if (!flags.out || (command !== "candidates" && command !== "report")) {
     console.log(
       "grant-search candidates (--query text [--id x --topics a,b --terms t --first-since YYYY-MM-DD --start-since --province ON,QC --department re --programme re --min n --max n --limit n] | --queries file.json) --out research-cache/grant-search/<run>\ngrant-search report --out research-cache/grant-search/<run>   (reads <run>/<id>/judged.json)\nLeads only; writes only under research-cache/grant-search/.",
     );
     return command ? 1 : 0;
   }
-  const out = await assertSearchOutputDir(root, values.out);
+  const out = await assertSearchOutputDir(root, flags.out);
   await mkdir(out, { recursive: true });
-
-  if (command === "candidates") {
-    const specs: QuerySpec[] = values.queries
-      ? (JSON.parse(await readFile(resolve(root, values.queries), "utf8")) as QuerySpec[])
-      : [specFromFlags(values)];
-    if (!specs.length || specs.some((s) => !s.query)) throw new Error("Every query needs text");
-    if (new Set(specs.map((s) => s.id)).size !== specs.length)
-      throw new Error("Duplicate query id");
-    const plans = specs.map(planQuery);
-    const { results, stats } = await searchGrants(
-      createReadStream(resolve(root, values.grants)),
-      plans,
-    );
-    for (const r of results) {
-      const dir = join(out, r.id);
-      await mkdir(dir, { recursive: true });
-      await writeReviewOutputs(dir, {
-        "candidates.json": JSON.stringify(r, null, 2) + "\n",
-        "candidates.md": candidatesMarkdown(r),
-        [TO_JUDGE]: JSON.stringify(toJudgeFile(r.query, r.candidates), null, 2) + "\n",
-      });
-    }
-    await writeReviewOutputs(out, {
-      "run.json":
-        JSON.stringify(
-          {
-            format: "candef-grant-search-run",
-            version: 1,
-            grants: relative(root, resolve(root, values.grants)),
-            stats,
-            queries: results.map((r) => ({
-              id: r.id,
-              query: r.query,
-              topics: r.topics,
-              counts: r.counts,
-            })),
-          },
-          null,
-          2,
-        ) + "\n",
-    });
-    console.log(JSON.stringify({ stats, counts: results.map((r) => [r.id, r.counts]) }));
-    return 0;
-  }
-
-  // report: every query folder with a judged file.
-  const summary: {
-    id: string;
-    query: string;
-    judged: number;
-    yes: number;
-    unsure: number;
-    precision: number | null;
-  }[] = [];
-  for (const id of readdirSync(out).sort()) {
-    const dir = join(out, id);
-    if (!existsSync(join(dir, "candidates.json")) || !existsSync(join(dir, "judged.json")))
-      continue;
-    const r = JSON.parse(await readFile(join(dir, "candidates.json"), "utf8")) as QueryResult;
-    const judged = await new ManualJudge(dir).judge(r.query, r.candidates);
-    const res = resultsMarkdown(r, judged);
-    await writeReviewOutputs(dir, {
-      "results.json":
-        JSON.stringify(
-          {
-            query: r.query,
-            judge: "manual",
-            precision: res.precision,
-            results: r.candidates.map((c) => ({ ...c, judgement: judged.get(c.key) })),
-          },
-          null,
-          2,
-        ) + "\n",
-      "results.md": res.markdown,
-    });
-    summary.push({
-      id,
-      query: r.query,
-      judged: r.candidates.length,
-      yes: res.yes,
-      unsure: res.unsure,
-      precision: res.precision,
-    });
-  }
-  await writeReviewOutputs(out, { "summary.json": JSON.stringify(summary, null, 2) + "\n" });
-  console.log(JSON.stringify(summary));
+  if (command === "candidates") await writeCandidates(root, out, flags);
+  else await writeReport(out);
   return 0;
 }
-
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href)
-  runGrantSearch(process.argv.slice(2))
-    .then((code) => {
-      process.exitCode = code;
-    })
-    .catch((error: unknown) => {
-      console.error(`grant-search: ${error instanceof Error ? error.message : String(error)}`);
-      process.exitCode = 1;
-    });
+runAsScript(import.meta.url, runGrantSearch, "grant-search: ");

@@ -1,3 +1,8 @@
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { compile } from "../compile/compile";
 import { generateStressCorpus } from "./stress";
@@ -121,4 +126,14 @@ describe("synthetic stress corpus", () => {
     const real = compile({ ...corpus, isDemo: false }, { today: TODAY });
     expect(real.ok).toBe(false);
   });
+});
+
+it("the stress build fails when --companies has no value, instead of building the default size", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "candef-stress-"));
+  const tsx = createRequire(import.meta.url).resolve("tsx/cli");
+  const script = resolve("bench/stress/build.ts");
+  const run = spawnSync(process.execPath, [tsx, script, "--companies"], { cwd });
+  expect(run.status).toBe(1);
+  expect(existsSync(join(cwd, ".stress", "build-metrics.json"))).toBe(false);
+  rmSync(cwd, { recursive: true, force: true });
 });

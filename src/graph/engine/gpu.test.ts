@@ -8,12 +8,15 @@ it("updates instanced bounds when positions move, so raycasts see the new locati
   const world = new T.Scene(),
     data = generateData("small"),
     batches = new GpuBatches(world, data);
-  batches.update(data, data.nodes.positions, null, null, new Set(), null);
+  const camera = new T.PerspectiveCamera(42);
+  batches.update(data, data.nodes.positions, null, null, new Set());
+  batches.updateProjection(camera, 1440, 900);
   const mesh = batches.nodes[0]!;
   mesh.computeBoundingSphere();
   const moved = new Float32Array(data.nodes.positions);
   for (let i = 0; i < data.nodes.count; i++) moved[i * 3] = moved[i * 3]! + 10000;
-  batches.update(data, moved, null, null, new Set(), null);
+  batches.update(data, moved, null, null, new Set());
+  batches.updateProjection(camera, 1440, 900);
   const ray = new T.Raycaster(
     new T.Vector3(moved[0]!, moved[1]!, moved[2]! + 20),
     new T.Vector3(0, 0, -1),
@@ -34,7 +37,7 @@ it("selection remains largest across kinds and unequal prominence", () => {
   const mask = new Uint8Array(data.nodes.count);
   mask[0] = 1;
   mask[100] = 1;
-  batches.update(data, data.nodes.positions, mask, 0, new Set([100]), null);
+  batches.update(data, data.nodes.positions, mask, 0, new Set([100]));
   const camera = new T.PerspectiveCamera(42, 1440 / 900, 0.1, 10000);
   camera.position.z = 2000;
   camera.updateMatrixWorld();
@@ -56,7 +59,8 @@ it("represents hidden nodes with zero scale/alpha and removes incident line vert
     batches = new GpuBatches(world, data);
   const mask = new Uint8Array(data.nodes.count);
   mask[0] = 1;
-  batches.update(data, data.nodes.positions, mask, 0, new Set(), null);
+  batches.update(data, data.nodes.positions, mask, 0, new Set());
+  batches.updateProjection(new T.PerspectiveCamera(42), 1440, 900);
   expect(batches.visibleNodes).toBe(1);
   expect(batches.visibleEdges).toBe(0);
   expect(batches.edges.every((e) => !e.visible)).toBe(true);
@@ -72,7 +76,7 @@ it("minimum screen size stays pickable and camera changes preserve edge geometry
     batches = new GpuBatches(world, data);
   const mask = new Uint8Array(data.nodes.count);
   mask[0] = 1;
-  batches.update(data, data.nodes.positions, mask, null, new Set(), null);
+  batches.update(data, data.nodes.positions, mask, null, new Set());
   const camera = new T.PerspectiveCamera(42, 1440 / 900, 0.1, 10000);
   camera.position.set(
     data.nodes.positions[0]!,

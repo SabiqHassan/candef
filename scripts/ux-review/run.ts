@@ -15,35 +15,31 @@
  * `--dry-run` validates the bundle and prints the command without contacting Antigravity.
  */
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
 import {
   cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
-  readFileSync,
   readdirSync,
+  readFileSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { arg } from "../../pipeline/arg";
+import { APPROVED_BRIEF, bundleFiles, bundleFolder, type BundleManifest } from "./bundle";
 
-const ROOT = resolve(import.meta.dirname, "../..");
-
-function arg(name: string): string | undefined {
-  const i = process.argv.indexOf(name);
-  return i >= 0 ? process.argv[i + 1] : undefined;
-}
 const id = arg("--id");
 const model = arg("--model") ?? "gemini-3.8-flash-high";
-const dry = process.argv.includes("--dry-run");
 if (!id || !/^[A-Za-z0-9._-]+$/.test(id)) {
   console.error("usage: run.ts --id <bundle id> [--dry-run] [--model <id>]");
   process.exit(2);
 }
-const bundle = join(ROOT, "research-cache", "ux-review", id);
+process.chdir(resolve(import.meta.dirname, "../.."));
+const bundle = bundleFolder(id);
 
 const MAX_PNG = 6 * 1024 * 1024;
 const MAX_TOTAL = 48 * 1024 * 1024;
@@ -57,81 +53,60 @@ const FORBIDDEN_IN_BRIEF = [
   /\bBN\s*\d{9}/i,
 ];
 
-function fail(msg: string): never {
-  console.error(`Bundle refused: ${msg}`);
+function stop(message: string): never {
+  console.error(message);
   process.exit(1);
 }
-const sha = (p: string) => createHash("sha256").update(readFileSync(p)).digest("hex");
+const fail: (msg: string) => never = (msg) => stop(`Bundle refused: ${msg}`);
 
-function validate() {
+function validate(): BundleManifest {
   if (!existsSync(join(bundle, "manifest.json"))) fail("manifest.json is missing (run capture.ts)");
-  const manifest = JSON.parse(readFileSync(join(bundle, "manifest.json"), "utf8")) as {
-    dataMode: string;
-    files: { file: string; sha256: string }[];
-  };
+  const manifest: BundleManifest = JSON.parse(readFileSync(join(bundle, "manifest.json"), "utf8"));
   if (manifest.dataMode !== "demo-fictional")
     fail(`dataMode is "${manifest.dataMode}", not demo-fictional`);
   const listed = new Set(manifest.files.map((f) => f.file));
-  const actual: string[] = [
-    ...readdirSync(join(bundle, "screenshots")).map((n) => `screenshots/${n}`),
-    "brief.md",
-  ];
-  for (const f of actual) if (!listed.has(f)) fail(`unlisted file in bundle: ${f}`);
-  for (const f of listed) if (!actual.includes(f)) fail(`listed file missing: ${f}`);
+  const actual = new Map(bundleFiles(bundle).map((f) => [f.file, f.sha256]));
+  for (const f of actual.keys()) if (!listed.has(f)) fail(`unlisted file in bundle: ${f}`);
+  for (const f of listed) if (!actual.has(f)) fail(`listed file missing: ${f}`);
   const extra = readdirSync(bundle).filter(
     (n) => !["manifest.json", "brief.md", "screenshots", "agy-result.json"].includes(n),
   );
   if (extra.length) fail(`unexpected entries in bundle folder: ${extra.join(", ")}`);
   let total = 0;
   for (const { file, sha256 } of manifest.files) {
-    const p = join(bundle, file);
-    if (sha(p) !== sha256) fail(`hash mismatch (file changed after capture): ${file}`);
-    const size = statSync(p).size;
+    if (actual.get(file) !== sha256) fail(`hash mismatch (file changed after capture): ${file}`);
+    const { size } = statSync(join(bundle, file));
     total += size;
-    if (file.startsWith("screenshots/")) {
-      if (!file.endsWith(".png")) fail(`only PNG screenshots are allowed: ${file}`);
-      if (size > MAX_PNG) fail(`screenshot too large: ${file}`);
-    } else if (file !== "brief.md") fail(`file type not allowed: ${file}`);
+    if (file === "brief.md") continue;
+    if (!file.endsWith(".png")) fail(`only PNG screenshots are allowed: ${file}`);
+    if (size > MAX_PNG) fail(`screenshot too large: ${file}`);
   }
   if (total > MAX_TOTAL) fail("bundle too large");
   const brief = readFileSync(join(bundle, "brief.md"), "utf8");
   if (brief.length > MAX_BRIEF) fail("brief.md too long");
-  if (brief !== readFileSync(join(ROOT, "docs/ux-review/brief.md"), "utf8"))
+  if (brief !== readFileSync(APPROVED_BRIEF, "utf8"))
     fail("brief.md differs from the approved docs/ux-review/brief.md (re-run capture.ts)");
   for (const rx of FORBIDDEN_IN_BRIEF)
     if (rx.test(brief)) fail(`brief.md matches a forbidden pattern: ${rx}`);
   return manifest;
 }
 
-const manifest = validate();
-console.log(`Bundle OK: ${manifest.files.length} files, demo-fictional data only.`);
+const { files } = validate();
+console.log(`Bundle OK: ${files.length} files, demo-fictional data only.`);
 
 const work = mkdtempSync(join(tmpdir(), `candef-ux-${id}-`));
-cpSync(join(bundle, "screenshots"), join(work, "screenshots"), { recursive: true });
-cpSync(join(bundle, "brief.md"), join(work, "brief.md"));
+for (const name of ["screenshots", "brief.md"])
+  cpSync(join(bundle, name), join(work, name), { recursive: true });
 
-const shots = manifest.files.filter((f) => f.file.startsWith("screenshots/")).map((f) => f.file);
+const shots = files.map((f) => f.file).filter((f) => f !== "brief.md");
 const prompt =
   "Follow the instructions in ./brief.md exactly. Open and look at each of these image files directly by path (do not list directories and do not start subagents): " +
   shots.join(", ") +
   ". When you have viewed all of them, reply with the review in the Markdown format the brief specifies, in this single reply. You cannot run commands or edit files; do not try.";
-const args = [
-  "-p",
-  prompt,
-  "--model",
-  model,
-  "--effort",
-  "high",
-  "--mode",
-  "plan",
-  "--sandbox",
-  "--output-format",
-  "json",
-  "--print-timeout",
-  "900s",
-];
+const mode = "--effort high --mode plan --sandbox --output-format json --print-timeout 900s";
+const args = ["-p", prompt, "--model", model, ...mode.split(" ")];
 
-if (dry) {
+if (process.argv.includes("--dry-run")) {
   console.log(
     `Dry run. Would run in ${work}:\n  agy ${args.map((a) => JSON.stringify(a)).join(" ")}`,
   );
@@ -149,37 +124,23 @@ const r = spawnSync("agy", args, {
 });
 rmSync(work, { recursive: true, force: true });
 writeFileSync(join(bundle, "agy-result.json"), r.stdout ?? "");
-if (r.status !== 0) {
-  console.error(`agy exited with ${r.status}\n${(r.stderr ?? "").slice(0, 2000)}`);
-  process.exit(1);
-}
-let result: {
-  status?: string;
-  response?: string;
-  usage?: unknown;
-  duration_seconds?: number;
-  conversation_id?: string;
-};
+if (r.status !== 0) stop(`agy exited with ${r.status}\n${(r.stderr ?? "").slice(0, 2000)}`);
+let result: { status?: string; response?: string; usage?: unknown; duration_seconds?: number };
 try {
   result = JSON.parse(r.stdout);
 } catch {
-  console.error("agy returned non-JSON output; raw output saved in the bundle folder");
-  process.exit(1);
+  stop("agy returned non-JSON output; raw output saved in the bundle folder");
 }
-if (result.status !== "SUCCESS" || !result.response) {
-  console.error(
-    `agy status: ${result.status}; no review text. Raw output saved in the bundle folder.`,
-  );
-  process.exit(1);
-}
+if (result.status !== "SUCCESS" || !result.response)
+  stop(`agy status: ${result.status}; no review text. Raw output saved in the bundle folder.`);
 
-const dir = join(ROOT, "docs", "reports", "ux-reviews");
+const dir = resolve("docs", "reports", "ux-reviews");
 mkdirSync(dir, { recursive: true });
 const file = join(dir, `${id}-${model}.md`);
 const header = `# Independent UX review: ${id}
 
 - **Reviewer:** Google Antigravity \`agy\`, model \`${model}\`, plan (read-only) mode, sandboxed.
-- **Inputs:** ${manifest.files.length} files, fictional demo data only (bundle manifest SHA-256 of file list: ${createHash("sha256").update(JSON.stringify(manifest.files)).digest("hex").slice(0, 16)}). See \`docs/ux-review/brief.md\`.
+- **Inputs:** ${files.length} files, fictional demo data only (bundle manifest SHA-256 of file list: ${hash("sha256", JSON.stringify(files)).slice(0, 16)}). See \`docs/ux-review/brief.md\`.
 - **Run:** ${new Date().toISOString()}, ${result.duration_seconds?.toFixed(1)} s, usage ${JSON.stringify(result.usage)}.
 - **Status:** raw model output below, unedited. Triage and decisions are in the "Triage" section appended by Claude after review. Nothing here has been applied automatically.
 

@@ -7,7 +7,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
-import { planDecisions, readDecisionsFile } from "../../pipeline/research/decisions";
+import type { CheckFile } from "../../pipeline/research/check/run";
+import { planDecisions, readDecisionsFile, reviewUnits } from "../../pipeline/research/decisions";
 import { loadResearchCorpus } from "../../pipeline/research/load";
 import { buildWorkspace } from "../../pipeline/research/workspace";
 
@@ -106,6 +107,86 @@ test("the owner can approve and reject claims and export a valid decisions file"
     page.locator('section.unit[data-id="a_legal"]').getByRole("radio", { name: "Approve" }),
   ).toBeChecked();
   expect(readFileSync(join(root, "orgs", "gamma.yaml"), "utf8")).toBe(ORG);
+});
+
+test("decisions carried to a page with another audit sample still export as a valid file", async ({
+  page,
+}) => {
+  const dir = mkdtempSync(join(tmpdir(), "candef-ws-check-"));
+  const ids = ["a_1", "a_2", "a_3", "a_4"];
+  try {
+    mkdirSync(join(dir, "sources"));
+    mkdirSync(join(dir, "orgs"));
+    writeFileSync(join(dir, "sources", "src_gamma.yaml"), SOURCE);
+    const facts = ids.map(
+      (id) =>
+        `  - { id: ${id}, predicate: legal_name, value: "Gamma ${id} Inc.", src: ["src_gamma#x"] }`,
+    );
+    writeFileSync(
+      join(dir, "orgs", "gamma.yaml"),
+      ORG.replace(/facts:[^]*/, `facts:\n${facts.join("\n")}\n`),
+    );
+    const records = reviewUnits(loadResearchCorpus(dir).corpus!, AT).map((u) => {
+      const extra = { reason: "", recommended: true, judgement: false, dependsOn: [], checks: [] };
+      return { ...u, ...extra, result: "passes", values: [], sources: [] };
+    });
+    /** The page of a check that drew these audit cards. */
+    const checkPage = (batch: string, audit: string[]) => {
+      const counts = { passes: 4, needs_you: 0, fix_first: 0 };
+      const check = { batch: batch.repeat(64), audit, records, counts, answerProblems: [] };
+      return buildWorkspace(dir, {
+        today: AT,
+        cacheDir: join(dir, "cache"),
+        check: { ...check, scope: { name: "x" } } as unknown as CheckFile,
+      });
+    };
+    const answer = async (id: string, name: string, reason?: string) => {
+      const card = page.locator(`section.unit[data-id="${id}"]`);
+      await card.getByRole("radio", { name }).check();
+      if (reason) await card.getByRole("textbox").fill(reason);
+    };
+    const exported = async (name: string) => {
+      const download = page.waitForEvent("download");
+      await page.getByRole("button", { name: "Export decisions" }).click();
+      await (await download).saveAs(join(dir, name));
+      const file = readDecisionsFile(join(dir, name));
+      if (file.version !== 2) throw new Error("not the export of a check page");
+      return {
+        decisions: file.decisions.map((d) => [d.id, d.decision, d.reason]),
+        audit: file.audit.map((a) => [a.id, a.verdict, a.reason]),
+      };
+    };
+    await page.goto("/methodology");
+    await page.setContent(checkPage("a", ["a_1", "a_2"]));
+    await answer("a_1", "Correct: matches the source");
+    await answer("a_2", "Wrong", "Another year");
+    await answer("a_3", "Approve");
+    await answer("a_4", "Reject", "Old name");
+    const first = await exported("first.json");
+    expect(first.audit).toEqual([
+      ["a_1", "confirm", undefined],
+      ["a_2", "wrong", "Another year"],
+    ]);
+
+    // The next check draws the other two. Nobody's "approve" becomes an audit answer.
+    const carried = {
+      decisions: [
+        ["a_1", "approve", undefined],
+        ["a_2", "reject", "Another year"],
+      ],
+      audit: [["a_4", "wrong", "Old name"]],
+    };
+    await page.setContent(checkPage("b", ["a_3", "a_4"]));
+    expect(await exported("reopened.json")).toEqual(carried);
+    await page.evaluate(() => localStorage.clear());
+    await page.setContent(checkPage("b", ["a_3", "a_4"]));
+    page.once("dialog", (d) => d.dismiss());
+    await page.locator("#import").setInputFiles(join(dir, "first.json"));
+    await expect(page.locator("#progress")).toContainText("1 approve · 2 reject · 1 undecided");
+    expect(await exported("imported.json")).toEqual(carried);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("filters, search and resume work across several organizations", async ({ page }) => {

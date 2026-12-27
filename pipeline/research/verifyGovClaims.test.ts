@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -305,7 +306,7 @@ describe("government claim verification", () => {
 
 describe("standalone government verifier CLI", () => {
   const cli = resolve("pipeline/research/verify-gov-claims-cli.ts");
-  const tsx = resolve("node_modules/tsx/dist/cli.mjs");
+  const tsx = createRequire(import.meta.url).resolve("tsx/cli");
   function run(root: string, args: string[] = []) {
     const result = spawnSync(process.execPath, [tsx, cli, ...args], {
       cwd: root,

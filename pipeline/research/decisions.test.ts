@@ -112,6 +112,51 @@ describe("review units", () => {
   });
 });
 
+describe("agreements and acquisitions as units", () => {
+  const MONEY = `{ amount: "100", currency: CAD, disclosure: disclosed, asStated: "$100" }`;
+  const parties = (...roles: string[]) =>
+    roles
+      .map((x) => {
+        const [role, org] = x.split(":");
+        return `{ orgId: org_${org}, role: ${role}, evidenceStrength: party_of_record, reportedName: ${org} }`;
+      })
+      .join(", ");
+  const agreement = (id: string, family: string, type: string, ...roles: string[]) =>
+    `  - { id: ${id}, family: ${family}, type: ${type}, title: Fictional, currency: CAD, repayability: unknown, programId: null, groupId: null, externalIds: [], disclosureRows: [], valueStatements: [], allocations: [], announcedOn: null, startOn: null, statusAsOf: { state: unknown, asOf: "2026" }, parties: [${parties(...roles)}], src: ["src_gamma#x"] }\n`;
+  const EXTRA =
+    "agreements:\n" +
+    agreement("agr_c", "procurement", "contract_award", "buyer:fund", "prime:gamma") +
+    agreement("agr_p", "partnership", "partnership", "partner:gamma", "partner:fund") +
+    `acquisitions:\n  - { id: acq_a, targetId: org_gamma, acquirerId: org_fund, history: [{ state: completed, date: "2025" }], consideration: ${MONEY}, reportedConsideration: [], src: ["src_gamma#x"] }\n`;
+
+  it("binds each to its organization; approves, rejects and refuses like any other record", () => {
+    const r = setup();
+    const path = join(r, "orgs", "gamma.yaml");
+    writeFileSync(path, ORG + EXTRA);
+    const units = reviewUnits(corpusOf(r), AT).slice(3);
+    expect(units.map((u) => [u.id, u.kind, u.orgId, u.approvable])).toEqual([
+      ["agr_c", "agreement", "org_gamma", true],
+      ["agr_p", "agreement", "org_gamma", false],
+      ["acq_a", "acquisition", "org_gamma", true],
+    ]);
+    const file = exportFor(r, {
+      agr_c: { decision: "approve" },
+      agr_p: { decision: "approve" },
+      acq_a: { decision: "reject", reason: "Fictional reason" },
+    });
+    const { approved, rejected, plan } = applyDecisions(r, file, OWNER);
+    expect([approved, rejected, plan.refused.map((d) => d.id)]).toEqual([
+      ["agr_c"],
+      ["acq_a"],
+      ["agr_p"],
+    ]);
+    const c = corpusOf(r);
+    expect(hasValidReview("agreement", c.agreements[0]!)).toBe(true);
+    expect(c.acquisitions[0]!.review?.note).toBe("Fictional reason");
+    expect(hasIntactReview("acquisition", c.acquisitions[0]!)).toBe(true);
+  });
+});
+
 describe("planning and applying decisions (owner only; synthetic corpora)", () => {
   it("approves with a valid review and rejects with the reason, both hash-bound", () => {
     const r = setup();
@@ -240,5 +285,34 @@ describe("decisions file validation (untrusted input)", () => {
       { ...good, format: "something-else" },
     ])
       expect(() => readDecisionsFile(write(r, bad))).toThrow(/not valid/);
+  });
+  it("reads the export of a check page (version 2) with its own checks", () => {
+    const r = setup();
+    const { decisions, ...base } = exportFor(r, { a_legal: { decision: "approve" } });
+    const audit = { id: "a_weak", hash: "0".repeat(64), verdict: "confirm", sourceOpened: true };
+    const file = {
+      ...base,
+      version: 2,
+      tiers: { batch: "1".repeat(64) },
+      decisions,
+      audit: [audit],
+    };
+    expect(readDecisionsFile(write(r, file))).toEqual(file);
+    // It is never planned without the check it belongs to.
+    expect(() => planDecisions(corpusOf(r), readDecisionsFile(write(r, file)), AT)).toThrow(
+      /another check/,
+    );
+    for (const [bad, message] of [
+      [{ ...file, version: 1 }, /not valid/],
+      [{ ...file, audit: [{ ...audit, id: "a_legal" }] }, /two entries for a_legal/],
+      [{ ...file, audit: [{ ...audit, verdict: "wrong" }] }, /marking a_weak wrong needs a reason/],
+      [
+        { ...file, decisions: [{ ...decisions[0], decision: "reject" }] },
+        /rejecting a_legal needs a reason/,
+      ],
+      [{ ...file, tiers: { batch: "x" } }, /not valid/],
+      ["{", /not valid JSON/],
+    ] as const)
+      expect(() => readDecisionsFile(write(r, bad))).toThrow(message);
   });
 });

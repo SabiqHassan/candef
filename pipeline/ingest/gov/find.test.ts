@@ -1,7 +1,8 @@
 import { Readable } from "node:stream";
 import { describe, expect, it } from "vitest";
-import { find, locatorOf, norm, rowMatches } from "./find";
+import { find, rowMatches } from "./find";
 import { parseLocator } from "./locators";
+import { norm } from "./util";
 
 const CONTRACTS = [
   "reference_number,vendor_name,vendor_postal_code,owner_org,contract_value,description_en",
@@ -28,7 +29,13 @@ describe("gov find (researcher discovery)", () => {
     });
     expect(dnd.map((h) => h.row.vendor_name)).toEqual(["Fictional Space Inc.", "Other Co"]);
   });
-  it("matches grant operating names and program filters, with amendment locators", () => {
+  it("refuses an empty or wrong file instead of reporting that nothing was found", async () => {
+    for (const text of ["", "a,b\n1,2"])
+      await expect(
+        find("contracts", Readable.from([text]), { names: ["fictional space"] }),
+      ).rejects.toThrow("not a contracts file: it has no vendor_name column");
+  });
+  it("matches grant operating names and program filters, with amendment locators", async () => {
     const row = {
       ref_number: "G-1",
       amendment_number: "2",
@@ -40,6 +47,8 @@ describe("gov find (researcher discovery)", () => {
     expect(rowMatches("grants", row, { names: ["fictional sensors"] })).toBe(true);
     expect(rowMatches("grants", row, { names: [], program: "defence investment" })).toBe(true);
     expect(rowMatches("grants", row, { names: [], program: "space" })).toBe(false);
-    expect(locatorOf("grants", row)).toContain("ref_number=G-1;amendment_number=2;");
+    const csv = [Object.keys(row), Object.values(row)].map((cells) => cells.join(",")).join("\n");
+    const [hit] = await find("grants", Readable.from([csv]), { names: ["fictional sensors"] });
+    expect(hit!.locator).toContain("ref_number=G-1;amendment_number=2;");
   });
 });

@@ -161,33 +161,33 @@ describe("labels", () => {
     weight,
     related: index === 1 || index === 2,
   });
+  const area = { x: 0, y: 0, width: 300, height: 100 };
   it("honours selected/hovered/weighted-related/anchor ordering and budget", () => {
     const r = placeLabels(
       [candidate(3, 180, 3), candidate(1, 60, 2, 1), candidate(0, 0, 0), candidate(2, 120, 2, 10)],
       3,
-      300,
-      100,
+      area,
     );
     expect(r.labels.map((l) => l.index)).toEqual([0, 2, 1]);
     expect(r.overflow).toBe(0);
   });
   it("rejects grid collisions, counts related overflow and obeys zero budget", () => {
     const c = [candidate(0, 0, 0), candidate(1, 10, 2), candidate(2, 100, 2)];
-    expect(placeLabels(c, 1, 300, 100).overflow).toBe(2);
-    expect(placeLabels(c, 10, 300, 100).labels.map((l) => l.index)).toEqual([0, 2]);
-    expect(placeLabels(c, 0, 300, 100).labels).toHaveLength(0);
+    expect(placeLabels(c, 1, area).overflow).toBe(2);
+    expect(placeLabels(c, 10, area).labels.map((l) => l.index)).toEqual([0, 2]);
+    expect(placeLabels(c, 0, area).labels).toHaveLength(0);
   });
   it("falls back to the left of the node when the right side runs off-view or collides", () => {
     const edge = { ...candidate(0, 280, 3), altX: 226 };
-    expect(placeLabels([edge], 10, 300, 100).labels.map((l) => l.x)).toEqual([226]);
+    expect(placeLabels([edge], 10, area).labels.map((l) => l.x)).toEqual([226]);
     const crowd = [candidate(0, 100, 0), { ...candidate(1, 120, 3), altX: 40 }];
-    expect(placeLabels(crowd, 10, 300, 100).labels.map((l) => [l.index, l.x])).toEqual([
+    expect(placeLabels(crowd, 10, area).labels.map((l) => [l.index, l.x])).toEqual([
       [0, 100],
       [1, 40],
     ]);
     // Neither side fits: rejected and counted as related overflow.
     const stuck = [candidate(0, 100, 0), { ...candidate(1, 120, 2), altX: 110 }];
-    expect(placeLabels(stuck, 10, 300, 100)).toMatchObject({ overflow: 1 });
+    expect(placeLabels(stuck, 10, area)).toMatchObject({ overflow: 1 });
   });
 });
 describe("on-demand scheduler", () => {
@@ -226,8 +226,8 @@ describe("on-demand scheduler", () => {
     expect(requests).toBe(2);
     callback!(16);
     expect(renders).toBe(2);
-    s.dispose();
-    s.dispose();
+    s.suspend();
+    s.suspend();
     s.invalidate();
     expect(requests).toBe(2);
   });
@@ -252,7 +252,7 @@ describe("on-demand scheduler", () => {
     expect(requests).toBe(2);
     s.resume();
     expect(requests).toBe(3);
-    s.dispose();
+    s.suspend();
     expect(cancelled).toEqual([2, 3]);
   });
 });

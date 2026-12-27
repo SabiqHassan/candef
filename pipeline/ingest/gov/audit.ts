@@ -1,111 +1,86 @@
 import type { ContractRow, GrantRow } from "./tbs";
+
 export interface ChainIssue {
   code: string;
   row: number;
   reason: string;
 }
+const contractIssues = {
+  missing_original: "No original disclosure; running-total arithmetic cannot be established",
+  chronology_ambiguous:
+    "Same reporting period/date; fingerprint order is deterministic but does not establish chronology",
+  arithmetic_mismatch:
+    "Previous disclosed total plus signed amendment differs from disclosed total; source values retained",
+  incomplete_arithmetic: "Missing total or delta; no zero or inferred delta substituted",
+  repeated_original:
+    "Another original in the same contract history; possible revision or identifier reuse",
+};
+const grantIssues = {
+  missing_original: "Amendment zero absent; original amount remains unknown",
+  repeated_amendment: "Repeated amendment number; conflicting disclosures require review",
+  amendment_gap: "Missing intermediate amendment; replacement totals are retained, never summed",
+  missing_total: "Replacement total not disclosed",
+  date_reversal: "Amendment dates disagree with sequence numbers",
+};
+
 /** Exact decimal sum; used for checks only, never for choosing an agreement's value. */
 export function decimalSum(values: string[]): string {
   const scale = Math.max(0, ...values.map((v) => v.split(".")[1]?.length ?? 0));
-  let sum = 0n;
-  for (const value of values) {
-    if (!/^[+-]?\d+(?:\.\d+)?$/.test(value)) throw new Error("Invalid decimal in arithmetic check");
-    const [whole, fraction = ""] = value.replace(/^[+-]/, "").split(".");
-    sum += (value.startsWith("-") ? -1n : 1n) * BigInt(whole! + fraction.padEnd(scale, "0"));
-  }
-  const digits = (sum < 0n ? -sum : sum).toString().padStart(scale + 1, "0");
-  const result = scale
-    ? `${digits.slice(0, -scale)}.${digits.slice(-scale)}`.replace(/\.?0+$/, "")
-    : digits;
-  return (sum < 0n ? "-" : "") + (result || "0");
+  const sum = values.reduce((total, value) => {
+    const [whole, fraction = ""] = value.split(".");
+    return total + BigInt(whole + fraction.padEnd(scale, "0"));
+  }, 0n);
+  const digits = String(sum < 0n ? -sum : sum).padStart(scale + 1, "0");
+  const point = digits.length - scale;
+  const fraction = digits.slice(point).replace(/0+$/, "");
+  return `${sum < 0n ? "-" : ""}${digits.slice(0, point)}${fraction && `.${fraction}`}`;
 }
+/** An amount however it is written: "250000.0" and "250000" are equal; not stated stays null. */
+export const decimal = (value: string | null): string | null => value && decimalSum([value]);
+
 export function auditContractChain(rows: ContractRow[]): ChainIssue[] {
   const issues: ChainIssue[] = [];
-  let previous: string | null = null;
+  const add = (code: keyof typeof contractIssues, row: number) =>
+    issues.push({ code, row, reason: contractIssues[code] });
   let complete = rows[0]?.instrument_type !== "A";
-  if (!complete)
-    issues.push({
-      code: "missing_original",
-      row: 0,
-      reason: "No original disclosure; running-total arithmetic cannot be established",
-    });
+  if (!complete) add("missing_original", 0);
   rows.forEach((r, i) => {
-    const tied =
-      i > 0 &&
-      r.reporting_period === rows[i - 1]!.reporting_period &&
-      r.contract_date === rows[i - 1]!.contract_date;
-    if (tied) {
-      complete = false;
-      issues.push({
-        code: "chronology_ambiguous",
-        row: i,
-        reason:
-          "Same reporting period/date; fingerprint order is deterministic but does not establish chronology",
-      });
-    }
+    const previous = rows[i - 1];
+    const amendment = r.instrument_type === "A";
     if (
-      r.instrument_type === "A" &&
-      complete &&
-      previous !== null &&
-      r.amendment_value !== null &&
-      r.contract_value !== null &&
-      decimalSum([previous, r.amendment_value]) !== decimalSum([r.contract_value])
-    )
-      issues.push({
-        code: "arithmetic_mismatch",
-        row: i,
-        reason:
-          "Previous disclosed total plus signed amendment differs from disclosed total; source values retained",
-      });
-    if (r.contract_value === null || (r.instrument_type === "A" && r.amendment_value === null)) {
+      previous?.reporting_period === r.reporting_period &&
+      previous.contract_date === r.contract_date
+    ) {
       complete = false;
-      issues.push({
-        code: "incomplete_arithmetic",
-        row: i,
-        reason: "Missing total or delta; no zero or inferred delta substituted",
-      });
+      add("chronology_ambiguous", i);
     }
-    if (i > 0 && r.instrument_type !== "A")
-      issues.push({
-        code: "repeated_original",
-        row: i,
-        reason:
-          "Another original in the same contract history; possible revision or identifier reuse",
-      });
-    previous = r.contract_value;
+    if (r.contract_value === null || (amendment && r.amendment_value === null)) {
+      complete = false;
+      add("incomplete_arithmetic", i);
+    } else if (
+      amendment &&
+      complete &&
+      decimalSum([previous!.contract_value!, r.amendment_value!]) !== decimal(r.contract_value)
+    )
+      add("arithmetic_mismatch", i);
+    if (previous && !amendment) add("repeated_original", i);
   });
   return issues;
 }
+
 export function auditGrantChain(rows: GrantRow[]): ChainIssue[] {
   const issues: ChainIssue[] = [];
-  if (rows[0]?.amendment_number !== 0)
-    issues.push({
-      code: "missing_original",
-      row: 0,
-      reason: "Amendment zero absent; original amount remains unknown",
-    });
+  const add = (code: keyof typeof grantIssues, row: number) =>
+    issues.push({ code, row, reason: grantIssues[code] });
+  if (rows[0]?.amendment_number !== 0) add("missing_original", 0);
   rows.forEach((r, i) => {
     const previous = rows[i - 1];
-    if (previous && r.amendment_number === previous.amendment_number)
-      issues.push({
-        code: "repeated_amendment",
-        row: i,
-        reason: "Repeated amendment number; conflicting disclosures require review",
-      });
-    if (previous && r.amendment_number > previous.amendment_number + 1)
-      issues.push({
-        code: "amendment_gap",
-        row: i,
-        reason: "Missing intermediate amendment; replacement totals are retained, never summed",
-      });
-    if (r.agreement_value === null)
-      issues.push({ code: "missing_total", row: i, reason: "Replacement total not disclosed" });
+    const step = previous ? r.amendment_number - previous.amendment_number : 1;
+    if (step === 0) add("repeated_amendment", i);
+    if (step > 1) add("amendment_gap", i);
+    if (r.agreement_value === null) add("missing_total", i);
     if (previous?.amendment_date && r.amendment_date && r.amendment_date < previous.amendment_date)
-      issues.push({
-        code: "date_reversal",
-        row: i,
-        reason: "Amendment dates disagree with sequence numbers",
-      });
+      add("date_reversal", i);
   });
   return issues;
 }

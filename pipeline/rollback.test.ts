@@ -1,6 +1,16 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { compile } from "./compile/compile";
 import { generateDemoCorpus } from "./demo/generate";
@@ -40,5 +50,35 @@ describe("snapshot rollback (D-18)", () => {
     unlinkSync(join(dir, first));
     expect(() => rollback(dir)).toThrow(/missing/);
     expect(existsSync(join(dir, manifest(dir).current))).toBe(true);
+  });
+});
+
+describe("a flag given without its value", () => {
+  it.each([
+    ["rollback.ts", ["research", "--dir"]],
+    ["build-preview.ts", ["--out"]],
+    ["build-preview.ts", ["--companies"]],
+  ])("%s %j fails and leaves the default folder alone", (script, args) => {
+    const root = mkdtempSync(join(tmpdir(), "candef-flag-"));
+    dirs.push(root);
+    const served = join(root, "public", "data", "research");
+    build(served, 20);
+    build(served, 25);
+    const before = manifest(served);
+    mkdirSync(join(root, "research"));
+    mkdirSync(join(root, "research-cache", "tiers"), { recursive: true });
+    writeFileSync(
+      join(root, "research-cache", "tiers", "tiers-x.json"),
+      JSON.stringify({ batch: "b", records: [] }),
+    );
+    const tsx = createRequire(import.meta.url).resolve("tsx/cli");
+    const run = spawnSync(process.execPath, [tsx, resolve("pipeline", script), ...args], {
+      cwd: root,
+      encoding: "utf8",
+    });
+    expect(run.status).toBe(1);
+    expect(run.stderr).toContain("ERR_INVALID_ARG_TYPE");
+    expect(manifest(served)).toEqual(before);
+    expect(existsSync(join(root, ".preview"))).toBe(false);
   });
 });

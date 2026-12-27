@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { buildWorkspace } from "./workspace";
+import { buildWorkspace, type WorkspaceShortlist } from "./workspace";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -37,7 +37,7 @@ facts:
     src: ["src_fictional#about"]
 `;
 
-function workspace() {
+function workspace(shortlist?: WorkspaceShortlist) {
   const root = mkdtempSync(join(tmpdir(), "candef-ws-unit-"));
   dirs.push(root);
   mkdirSync(join(root, "sources"));
@@ -47,7 +47,7 @@ function workspace() {
   writeFileSync(join(root, "orgs", "aaa.yaml"), org("aaa", "Aaa Excluded", "excluded"));
   writeFileSync(join(root, "orgs", "bbb.yaml"), org("bbb", "Bbb Included", "included"));
   writeFileSync(join(root, "orgs", "ccc.yaml"), org("ccc", "Ccc Included", "included"));
-  return buildWorkspace(root, { today: "2026-10-13", cacheDir: join(root, "cache") });
+  return buildWorkspace(root, { today: "2026-10-13", cacheDir: join(root, "cache"), shortlist });
 }
 
 describe("review workspace ordering", () => {
@@ -98,5 +98,23 @@ facts:
     expect(html).toContain("Reporting period: <b>2023-2024, Q2</b>");
     expect(html).toContain(`<summary>row fingerprint</summary><code>${sha}</code>`);
     expect(html).not.toContain("vendor_name=Fictional%20Aster");
+  });
+});
+
+describe("review workspace short list", () => {
+  const list = { title: "Fixes", records: { a_bbb_elig: "Checked twice.", a_ccc_legal: null } };
+  it("shows only the listed claims and marks nothing as decided", () => {
+    const html = workspace(list);
+    const units = [...html.matchAll(/<section class="unit" data-id="([^"]+)"/g)].map((m) => m[1]);
+    expect(units.sort()).toEqual(["a_bbb_elig", "a_ccc_legal"]);
+    expect(html.match(/data-recommend="approve"/g)).toHaveLength(1);
+    expect(html).toContain("Approve all 1 recommended");
+    expect(html).not.toMatch(/value="approve"[^>]*checked/);
+  });
+  it("has no accept button on the full workspace", () => {
+    expect(workspace()).not.toContain('id="accept"');
+  });
+  it("refuses a list naming a record that is not open for review", () => {
+    expect(() => workspace({ title: "x", records: { a_missing: null } })).toThrow(/a_missing/);
   });
 });

@@ -1,12 +1,13 @@
+import { append } from "../../../src/domain/collections";
 import { businessNumberRoot, nameKeys, postalFsa } from "../../research/names";
 import { compare, rowFingerprint, rowLocator } from "./locators";
-import { matchRecipient } from "./match";
-import type { MatchResult, Recipient, RecipientIndex } from "./match";
-import type { ContractRow, GrantRow } from "./tbs";
+import { matchRecipient, type MatchResult, type Recipient, type RecipientIndex } from "./match";
+import { recipientNames, referenceColumn, type Cells, type DatasetKind, type TbsRows } from "./tbs";
+import { unique } from "./util";
 
 export interface LinkInput {
   rowId: string;
-  dataset: "contracts" | "grants";
+  dataset: DatasetKind;
   reference: string;
   locator: string;
   recipient: Recipient;
@@ -15,57 +16,66 @@ export interface LinkInput {
 }
 export interface LinkDecision extends MatchResult {
   rowId: string;
-  dataset: LinkInput["dataset"];
+  dataset: DatasetKind;
   locator: string;
   outcome: "linked" | "candidate" | "excluded";
   reasons: string[];
   anchors: string[];
 }
-export function contractLink(row: ContractRow): LinkInput {
-  const department = row.owner_org || row.buyer_name;
-  return {
-    rowId: `contracts:${rowFingerprint(row)}`,
-    dataset: "contracts",
-    reference: row.reference_number,
-    locator: rowLocator("contracts", row),
-    recipient: {
-      names: [row.vendor_name],
-      businessNumber: null,
-      postal: row.vendor_postal_code || null,
-    },
-    keys:
-      department && row.procurement_id
-        ? [JSON.stringify(["contracts", department, row.procurement_id])]
-        : [],
-  };
+
+export function recipientOf(kind: DatasetKind, cells: Partial<Cells>): Recipient {
+  const names = recipientNames(kind, cells);
+  return kind === "contracts"
+    ? { names, businessNumber: null, postal: cells.vendor_postal_code ?? null }
+    : {
+        names: names.filter(Boolean),
+        businessNumber: cells.recipient_business_number ?? null,
+        postal: cells.recipient_postal_code ?? null,
+      };
 }
-export function grantLink(row: GrantRow): LinkInput {
+export function agreementKeys(kind: DatasetKind, cells: Partial<Cells>): string[] {
+  const text = (column: string) => (cells[column] ?? "").trim();
+  const contract = kind === "contracts";
+  const department = text("owner_org") || (contract ? text("buyer_name") : "");
+  const identifiers = contract
+    ? [["contracts", text("procurement_id")]]
+    : [
+        ["grants-ref", text("ref_number")],
+        ["grants-number", text("agreement_number")],
+      ];
+  return identifiers
+    .filter(([, identifier]) => department && identifier)
+    .map(([type, identifier]) => JSON.stringify([type, department, identifier]));
+}
+export function linkInput<K extends DatasetKind>(kind: K, row: TbsRows[K]): LinkInput {
+  const cells = row as unknown as Cells;
+  const { names, businessNumber, postal } = recipientOf(kind, cells);
   return {
-    rowId: `grants:${rowFingerprint(row)}`,
-    dataset: "grants",
-    reference: row.ref_number,
-    locator: rowLocator("grants", row),
-    recipient: {
-      names: [row.recipient_legal_name, row.recipient_operating_name].filter(Boolean),
-      businessNumber: row.recipient_business_number || null,
-      postal: row.recipient_postal_code || null,
-    },
-    keys: row.owner_org
-      ? [
-          ...(row.ref_number
-            ? [JSON.stringify(["grants-ref", row.owner_org, row.ref_number])]
-            : []),
-          ...(row.agreement_number
-            ? [JSON.stringify(["grants-number", row.owner_org, row.agreement_number])]
-            : []),
-        ]
-      : [],
+    rowId: `${kind}:${rowFingerprint(row)}`,
+    dataset: kind,
+    reference: cells[referenceColumn[kind]]!,
+    locator: rowLocator(kind, row),
+    recipient: { names, businessNumber: businessNumber || null, postal: postal || null },
+    keys: agreementKeys(kind, cells),
   };
 }
 
+const outcomes = {
+  confirmed: "linked",
+  ambiguous: "candidate",
+  no_match: "excluded",
+  consortium: "excluded",
+} as const;
 /** Two finite propagation stages. Only independent direct seeds teach identifiers; no recursive name learning. */
 export function linkRows(inputs: readonly LinkInput[], index: RecipientIndex): LinkDecision[] {
-  const rows = [...inputs].sort((a, b) => compare(a.rowId, b.rowId));
+  const rows = inputs
+    .map((input) => ({
+      ...input,
+      names: input.recipient.names.flatMap(nameKeys),
+      bn: businessNumberRoot(input.recipient.businessNumber),
+      fsa: postalFsa(input.recipient.postal),
+    }))
+    .sort((a, b) => compare(a.rowId, b.rowId));
   const decisions = rows.map((r): LinkDecision => {
     const match = matchRecipient(r.recipient, index);
     return {
@@ -73,114 +83,81 @@ export function linkRows(inputs: readonly LinkInput[], index: RecipientIndex): L
       rowId: r.rowId,
       dataset: r.dataset,
       locator: r.locator,
-      outcome:
-        match.status === "confirmed"
-          ? "linked"
-          : match.status === "ambiguous"
-            ? "candidate"
-            : "excluded",
+      outcome: outcomes[match.status],
       reasons: [match.method],
       anchors: [],
     };
   });
-  const candidate = (d: LinkDecision, reason: string) => {
-    d.status = "ambiguous";
-    d.outcome = "candidate";
-    d.method = reason;
-    d.reasons = [...new Set([...d.reasons, reason])].sort(compare);
-    d.anchors = [];
-  };
-  const groups = new Map<string, number[]>();
-  rows.forEach((r, i) => r.keys.forEach((k) => groups.set(k, [...(groups.get(k) ?? []), i])));
+  const decide = (
+    d: LinkDecision,
+    status: "confirmed" | "ambiguous",
+    method: string,
+    anchors: string[],
+  ) => Object.assign(d, { status, outcome: outcomes[status], method, anchors });
+
+  const byKey = new Map<string, number[]>();
+  rows.forEach((r, i) => r.keys.forEach((key) => append(byKey, key, i)));
+  const groups = [...byKey].sort(([a], [b]) => compare(a, b));
   // A contradictory/unresolved party poisons the key, including already confirmed rows.
-  const blocked = new Set<number>();
-  for (const members of groups.values()) {
-    const orgs = new Set(members.flatMap((i) => decisions[i]!.candidates));
-    const roots = new Set(
-      members
-        .map((i) => businessNumberRoot(rows[i]!.recipient.businessNumber))
-        .filter((r): r is string => r !== null),
-    );
-    if (
-      roots.size > 1 ||
-      orgs.size > 1 ||
-      members.some((i) => {
-        const d = decisions[i]!;
-        return d.status !== "confirmed" && d.method !== "name_only";
-      })
-    )
-      for (const i of members) blocked.add(i);
-  }
+  const contradictory = (members: number[]) =>
+    new Set(members.flatMap((i) => decisions[i]!.candidates)).size > 1 ||
+    new Set(members.flatMap((i) => rows[i]!.bn ?? [])).size > 1 ||
+    members.some((i) => {
+      const { status, method } = decisions[i]!;
+      return status !== "confirmed" && method !== "name_only";
+    });
+  const blocked = new Set(groups.flatMap(([, members]) => (contradictory(members) ? members : [])));
   // Do not let a blocked bridge contaminate a neighboring key.
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const members of groups.values())
-      if (members.some((i) => blocked.has(i)))
-        for (const i of members)
-          if (!blocked.has(i)) {
-            blocked.add(i);
-            changed = true;
-          }
+  for (let size = -1; size !== blocked.size;) {
+    size = blocked.size;
+    for (const [, members] of groups)
+      if (members.some((i) => blocked.has(i))) members.forEach((i) => blocked.add(i));
   }
-  for (const i of blocked)
-    if (decisions[i]!.candidates.length) candidate(decisions[i]!, "agreement_identity_conflict");
+  for (const i of blocked) {
+    const d = decisions[i]!;
+    if (!d.candidates.length) continue;
+    decide(d, "ambiguous", "agreement_identity_conflict", []);
+    d.reasons = unique([...d.reasons, d.method]).sort(compare);
+  }
 
   const seeds = decisions.flatMap((d, i) => (d.status === "confirmed" ? [i] : []));
-  for (let i = 0; i < rows.length; i++) {
-    const row = rows[i]!,
-      d = decisions[i]!;
-    if (blocked.has(i) || d.method !== "name_only" || d.candidates.length !== 1) continue;
-    const names = new Set(row.recipient.names.flatMap(nameKeys));
-    const bn = businessNumberRoot(row.recipient.businessNumber),
-      fsa = postalFsa(row.recipient.postal);
+  decisions.forEach((d, i) => {
+    if (blocked.has(i) || d.method !== "name_only") return;
+    const { names, bn, fsa } = rows[i]!;
     const anchors = seeds.filter((j) => {
-      const anchor = rows[j]!,
-        seed = decisions[j]!;
-      if (
-        seed.orgId !== d.orgId ||
-        !anchor.recipient.names.flatMap(nameKeys).some((n) => names.has(n))
-      )
-        return false;
+      const anchor = rows[j]!;
+      const seed = decisions[j]!;
       return (
-        (bn !== null && bn === businessNumberRoot(anchor.recipient.businessNumber)) ||
-        (seed.method === "name+bn" && fsa !== null && fsa === postalFsa(anchor.recipient.postal))
+        seed.orgId === d.orgId &&
+        ((bn !== null && bn === anchor.bn) ||
+          (seed.method === "name+bn" && fsa !== null && fsa === anchor.fsa)) &&
+        anchor.names.some((name) => names.includes(name))
       );
     });
-    if (anchors.length) {
-      d.status = "confirmed";
-      d.outcome = "linked";
-      d.method = bn ? "anchor+bn" : "anchor+postal";
-      d.anchors = anchors.map((j) => rows[j]!.rowId).sort(compare);
-      d.reasons.push(d.method);
-    }
-  }
+    if (!anchors.length) return;
+    decide(
+      d,
+      "confirmed",
+      bn ? "anchor+bn" : "anchor+postal",
+      anchors.map((j) => rows[j]!.rowId),
+    );
+    d.reasons.push(d.method);
+  });
   // Group-based propagation can cross periods/references, but not a conflicting party or dataset family.
-  changed = true;
-  while (changed) {
+  for (let changed = true; changed;) {
     changed = false;
-    for (const [key, members] of [...groups].sort(([a], [b]) => compare(a, b))) {
+    for (const [key, members] of groups) {
       if (members.some((i) => blocked.has(i))) continue;
-      const anchors = members.filter((i) => decisions[i]!.status === "confirmed");
+      const anchors = members.flatMap((i) => {
+        const d = decisions[i]!;
+        if (d.status !== "confirmed") return [];
+        return d.anchors.length ? d.anchors : [d.rowId];
+      });
       if (!anchors.length) continue;
       for (const i of members) {
         const d = decisions[i]!;
-        if (
-          d.method !== "name_only" ||
-          d.candidates.length !== 1 ||
-          d.orgId !== decisions[anchors[0]!]!.orgId
-        )
-          continue;
-        d.status = "confirmed";
-        d.outcome = "linked";
-        d.method = "agreement_anchor";
-        d.anchors = [
-          ...new Set(
-            anchors.flatMap((j) =>
-              decisions[j]!.anchors.length ? decisions[j]!.anchors : [rows[j]!.rowId],
-            ),
-          ),
-        ].sort(compare);
+        if (d.method !== "name_only") continue;
+        decide(d, "confirmed", "agreement_anchor", unique(anchors).sort(compare));
         d.reasons.push(`same scoped identifier ${key}`);
         changed = true;
       }

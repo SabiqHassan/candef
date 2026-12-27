@@ -11,32 +11,33 @@ import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 
+const text = (max: number) => z.string().max(max);
 const Row = z.object({
-  reference: z.string().max(200),
-  amendment: z.string().max(20).nullable(),
-  reportedName: z.string().max(400),
-  operatingName: z.string().max(400).nullable(),
-  businessNumber: z.string().max(40).nullable(),
-  postalArea: z.string().max(10).nullable(),
-  department: z.string().max(400),
-  program: z.string().max(400).nullable(),
-  value: z.string().max(40).nullable(),
-  start: z.string().max(20).nullable(),
-  end: z.string().max(20).nullable(),
+  reference: text(200),
+  amendment: text(20).nullable(),
+  reportedName: text(400),
+  operatingName: text(400).nullable(),
+  businessNumber: text(40).nullable(),
+  postalArea: text(10).nullable(),
+  department: text(400),
+  program: text(400).nullable(),
+  value: text(40).nullable(),
+  start: text(20).nullable(),
+  end: text(20).nullable(),
 });
 export type GovCheckRow = z.infer<typeof Row>;
 
-export const GovCheck = z.object({
+const GovCheck = z.object({
   format: z.literal("candef-gov-row-check"),
   version: z.literal(1),
-  dataset: z.string().max(40),
-  datasetChecksums: z.array(z.string().max(200)).max(8),
-  checkedAt: z.string().max(40),
+  dataset: text(40),
+  datasetChecksums: z.array(text(200)).max(8),
+  checkedAt: text(40),
   results: z.record(
-    z.string().max(200),
+    text(200),
     z.object({
       verdict: z.enum(["match", "findings"]),
-      findings: z.array(z.string().max(200)).max(50),
+      findings: z.array(text(200)).max(50),
       rows: z.array(Row).max(6),
     }),
   ),
@@ -47,16 +48,12 @@ export type GovCheckFile = z.infer<typeof GovCheck>;
 export function readGovCheck(cacheDir: string): GovCheckFile | null {
   const dir = join(cacheDir, "review");
   if (!existsSync(dir)) return null;
-  const files = readdirSync(dir)
-    .filter((f) => /^gov-check-.*\.json$/.test(f))
-    .sort()
-    .reverse();
-  for (const f of files) {
+  const files = readdirSync(dir).filter((f) => /^gov-check-.*\.json$/.test(f));
+  for (const file of files.sort().reverse()) {
     try {
-      const parsed = GovCheck.safeParse(JSON.parse(readFileSync(join(dir, f), "utf8")));
-      if (parsed.success) return parsed.data;
+      return GovCheck.parse(JSON.parse(readFileSync(join(dir, file), "utf8")));
     } catch {
-      // Unreadable: try the next older file.
+      // Unreadable or invalid: try the next older file.
     }
   }
   return null;
@@ -68,25 +65,43 @@ const esc = (s: string) =>
     (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!,
   );
 
+const COLUMNS = [
+  "Reference",
+  "Recipient as reported",
+  "BN",
+  "Postal area",
+  "Department",
+  "Value",
+  "Dates",
+];
+function rowHtml(row: GovCheckRow): string {
+  const { amendment, operatingName, end } = row;
+  const cells = [
+    esc(row.reference) + (amendment === null ? "" : ` / amendment ${esc(amendment)}`),
+    esc(row.reportedName) +
+      (operatingName ? ` <span class="muted">(operating: ${esc(operatingName)})</span>` : ""),
+    esc(row.businessNumber ?? ""),
+    esc(row.postalArea ?? ""),
+    esc(row.department),
+    esc(row.value ?? ""),
+    esc(row.start ?? "") + (end ? ` to ${esc(end)}` : ""),
+  ];
+  return `<tr>${cells.map((cell) => `<td>${cell}</td>`).join("")}</tr>`;
+}
 /** HTML for one agreement: the verdict, the cited row's key fields, and what the check does not show. */
 export function govCheckHtml(check: GovCheckFile | null, agreementId: string): string {
   if (!check) return "";
-  const r = check.results[agreementId];
-  if (!r)
-    return `<div class="rowcheck muted">Row check: this agreement was not in the automated check (dataset ${esc(check.dataset)}).</div>`;
+  const dataset = esc(check.dataset);
+  const result = check.results[agreementId];
+  if (!result)
+    return `<div class="rowcheck muted">Row check: this agreement was not in the automated check (dataset ${dataset}).</div>`;
   const verdict =
-    r.verdict === "match"
+    result.verdict === "match"
       ? '<span class="ok">Every recorded value equals the cited dataset row.</span>'
-      : `<span class="bad">The recorded values differ from the cited row (${r.findings.map(esc).join(", ")}). Do not approve until this is resolved.</span>`;
-  const rows = r.rows
-    .map(
-      (x) =>
-        `<tr><td>${esc(x.reference)}${x.amendment !== null ? ` / amendment ${esc(x.amendment)}` : ""}</td><td>${esc(x.reportedName)}${x.operatingName ? ` <span class="muted">(operating: ${esc(x.operatingName)})</span>` : ""}</td><td>${esc(x.businessNumber ?? "")}</td><td>${esc(x.postalArea ?? "")}</td><td>${esc(x.department)}</td><td>${esc(x.value ?? "")}</td><td>${esc(x.start ?? "")}${x.end ? ` to ${esc(x.end)}` : ""}</td></tr>`,
-    )
-    .join("");
-  return `<div class="rowcheck"><h4>Automated row check <span class="muted">(dataset ${esc(check.dataset)})</span></h4><p>${verdict}</p>${
-    rows
-      ? `<table class="rowtable"><thead><tr><th>Reference</th><th>Recipient as reported</th><th>BN</th><th>Postal area</th><th>Department</th><th>Value</th><th>Dates</th></tr></thead><tbody>${rows}</tbody></table>`
-      : '<p class="muted">The cited row could not be shown.</p>'
-  }<p class="muted">This confirms the values match the dataset row. It does not decide that the recipient named in the row is the company this claim is attached to: check the name, business number and postal area above against the company.</p></div>`;
+      : `<span class="bad">The recorded values differ from the cited row (${result.findings.map(esc).join(", ")}). Do not approve until this is resolved.</span>`;
+  const headers = COLUMNS.map((column) => `<th>${column}</th>`).join("");
+  const rows = result.rows.length
+    ? `<table class="rowtable"><thead><tr>${headers}</tr></thead><tbody>${result.rows.map(rowHtml).join("")}</tbody></table>`
+    : '<p class="muted">The cited row could not be shown.</p>';
+  return `<div class="rowcheck"><h4>Automated row check <span class="muted">(dataset ${dataset})</span></h4><p>${verdict}</p>${rows}<p class="muted">This confirms the values match the dataset row. It does not decide that the recipient named in the row is the company this claim is attached to: check the name, business number and postal area above against the company.</p></div>`;
 }

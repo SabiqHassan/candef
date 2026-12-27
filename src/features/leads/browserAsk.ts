@@ -4,19 +4,17 @@
  * any other host. The model can only call one tool, `search_leads`, which runs the same ranking code
  * as the Leads page over the loaded government-data leads. Leads are unverified.
  */
-import { searchLeadsIn, type LeadsIndex } from "./leadsData";
-import { TAG_LABELS } from "../../domain/leads/vocabulary";
-import type { SiteLead } from "../../domain/leads/siteTypes";
+import type { LeadsFile, SiteLead } from "../../domain/leads/siteData";
+import { TAG_IDS as TAGS } from "../../domain/leads/vocabulary";
+import { searchLeadsIn } from "./leadsData";
 
+/** The models offered: [id, label]. */
 export const ASK_MODELS = [
-  { id: "claude-haiku-5-5", label: "Haiku 5.5 (fastest, cheapest)" },
-  { id: "claude-sonnet-5-5", label: "Sonnet 5.5 (better with vague requests)" },
+  ["claude-haiku-5-5", "Haiku 5.5 (fastest, cheapest)"],
+  ["claude-sonnet-5-5", "Sonnet 5.5 (better with vague requests)"],
 ] as const;
 
-const API_URL = "https://api.anthropic.com/v1/messages";
 const MAX_STEPS = 6;
-
-const TAGS = Object.keys(TAG_LABELS);
 
 const SYSTEM = `You answer questions about companies found in Canadian federal grants and contracts data. Use ONLY the search_leads tool. Every company you mention must come from a tool result.
 
@@ -35,11 +33,6 @@ Turning a request into filters:
 - If a search returns nothing, widen it once by dropping the narrowest filter, and say you did. If the request is too vague to search, ask one short question instead.
 
 Answer format: plain text. Start with one or two sentences: how many companies matched, the filters you used, and the main caveat. Then at most 10 companies, best first. For each: name, province or city if known, the tags, and one to three evidence rows (date, department, programme or category, amount in Canadian dollars, reference). Keep it short and honest.`;
-
-type Block =
-  | { type: "text"; text: string }
-  | { type: "tool_use"; id: string; name: string; input: Record<string, unknown> };
-type Msg = { role: "user" | "assistant"; content: string | unknown[] };
 
 const TOOL = {
   name: "search_leads",
@@ -85,79 +78,96 @@ const compact = (l: SiteLead) => ({
   })),
 });
 
-function runSearch(index: LeadsIndex, input: Record<string, unknown>): string {
-  const q: Record<string, unknown> = { ...input };
-  q.limit = Math.min(Number(q.limit) || 10, 15);
-  const r = searchLeadsIn(index, q as Parameters<typeof searchLeadsIn>[1]);
-  return JSON.stringify({
-    totalMatches: r.total,
-    shown: r.hits.length,
-    leads: r.hits.map((h) => compact(h.d)),
-  });
+function runSearch(data: LeadsFile, input: Record<string, unknown>): string {
+  const limit = Math.min(Number(input.limit) || 10, 15);
+  const { total, hits } = searchLeadsIn(data, { ...input, limit });
+  return JSON.stringify({ totalMatches: total, shown: hits.length, leads: hits.map(compact) });
 }
 
 export class AskError extends Error {}
+
+interface Reply {
+  content: (
+    | { type: "text"; text: string }
+    | { type: "tool_use"; id: string; input: Record<string, unknown> }
+  )[];
+  stop_reason: string;
+}
+
+/** One request to Anthropic; every failure becomes a plain message that never holds the key. */
+async function send(apiKey: string, body: object): Promise<Reply> {
+  const res = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-api-key": apiKey,
+      "anthropic-version": "2023-06-01",
+      "anthropic-dangerous-direct-browser-access": "true",
+    },
+    body: JSON.stringify(body),
+  }).catch(() => {
+    throw new AskError("Could not reach api.anthropic.com. Check your connection and try again.");
+  });
+  if (res.status === 401)
+    throw new AskError("Anthropic rejected that key (401). Check it and try again.");
+  if (res.status === 429)
+    throw new AskError(
+      "Anthropic says you are over a rate or spending limit (429). Try again later.",
+    );
+  const reply = await res.json().catch(() => null);
+  if (!res.ok) {
+    // Anthropic's own explanation (for example "credit balance is too low") never holds the key.
+    const why = reply?.error?.message;
+    const detail = typeof why === "string" ? ` ${why.slice(0, 300)}` : "";
+    throw new AskError(`Anthropic returned an error (HTTP ${res.status}).${detail}`);
+  }
+  if (!reply)
+    throw new AskError("The answer was interrupted. Check your connection and try again.");
+  return reply;
+}
 
 /** Runs the question. The key goes only to Anthropic; errors never echo it. */
 export async function askInBrowser(opts: {
   apiKey: string;
   model: string;
   question: string;
-  index: LeadsIndex;
-  signal?: AbortSignal;
+  /** Waits until all leads have arrived; asked for only when the model searches. */
+  data: () => Promise<LeadsFile>;
 }): Promise<string> {
-  const messages: Msg[] = [{ role: "user", content: opts.question }];
+  // A pasted key with a stray space or a "smart" character cannot be sent as a header at all.
+  if (!/^[\x21-\x7e]+$/.test(opts.apiKey))
+    throw new AskError("That key contains a space or an unusual character. Paste it again.");
+  const messages: { role: "user" | "assistant"; content: unknown }[] = [
+    { role: "user", content: opts.question },
+  ];
   for (let step = 0; step <= MAX_STEPS; step++) {
-    let res: Response;
-    try {
-      res = await fetch(API_URL, {
-        method: "POST",
-        signal: opts.signal,
-        headers: {
-          "content-type": "application/json",
-          "x-api-key": opts.apiKey,
-          "anthropic-version": "2023-06-01",
-          "anthropic-dangerous-direct-browser-access": "true",
-        },
-        body: JSON.stringify({
-          model: opts.model,
-          max_tokens: 3000,
-          system: SYSTEM,
-          tools: step < MAX_STEPS ? [TOOL] : [],
-          messages,
-        }),
-      });
-    } catch {
-      throw new AskError("Could not reach api.anthropic.com. Check your connection and try again.");
-    }
-    if (res.status === 401)
-      throw new AskError("Anthropic rejected that key (401). Check it and try again.");
-    if (res.status === 429)
-      throw new AskError(
-        "Anthropic says you are over a rate or spending limit (429). Try again later.",
-      );
-    if (!res.ok) throw new AskError(`Anthropic returned an error (HTTP ${res.status}).`);
-    const body = (await res.json()) as { content: Block[]; stop_reason: string };
-    const calls = body.content.filter(
-      (b): b is Extract<Block, { type: "tool_use" }> => b.type === "tool_use",
-    );
-    if (body.stop_reason === "tool_use" && calls.length) {
-      messages.push({ role: "assistant", content: body.content });
-      messages.push({
-        role: "user",
-        content: calls.map((c) => ({
-          type: "tool_result",
-          tool_use_id: c.id,
-          content: runSearch(opts.index, c.input),
-        })),
-      });
+    const { content, stop_reason } = await send(opts.apiKey, {
+      model: opts.model,
+      max_tokens: 3000,
+      system: SYSTEM,
+      // The tool list stays the same in every step; the last step only forbids using it.
+      tools: [TOOL],
+      tool_choice: { type: step < MAX_STEPS ? "auto" : "none" },
+      messages,
+    });
+    const calls = content.filter((b) => b.type === "tool_use");
+    if (stop_reason === "tool_use" && calls.length) {
+      const data = await opts.data();
+      const results = calls.map((c) => ({
+        type: "tool_result",
+        tool_use_id: c.id,
+        content: runSearch(data, c.input),
+      }));
+      messages.push({ role: "assistant", content }, { role: "user", content: results });
       continue;
     }
-    const text = body.content
-      .filter((b): b is Extract<Block, { type: "text" }> => b.type === "text")
+    const text = content
+      .filter((b) => b.type === "text")
       .map((b) => b.text)
       .join("\n")
       .trim();
+    if (stop_reason === "max_tokens")
+      return `${text}\n\n(The answer was cut off at the length limit. Ask for fewer companies.)`.trim();
     return text || "The model returned no answer.";
   }
   throw new AskError("The model kept searching without answering. Try a narrower question.");

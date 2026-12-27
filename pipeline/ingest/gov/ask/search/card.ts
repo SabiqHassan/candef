@@ -3,55 +3,23 @@
  * pages) behind it, so the card can be checked line by line. Facts the data does not give are listed
  * as unknowns, never filled in. Rendering to Markdown lives here too.
  */
-import type { LeadRow, TierEvidence } from "../leadIndex";
-import type { ProfileLine } from "../profiles";
-import { TAGS, type TagId } from "../tags";
-import {
-  LEAD_LABEL,
-  type Answer,
-  type Claim,
-  type GovSource,
-  type LeadCard,
-  type Source,
-  type UnknownField,
-} from "./schema";
+import type { LeadTier } from "../../../../../src/domain/leads/query";
+import { foldAccents, type matchedFields } from "../../../../../src/domain/leads/rank";
+import type { LeadLine } from "../../../../../src/domain/leads/search";
+import { TAG_LABELS } from "../../../../../src/domain/leads/vocabulary";
+import type { LeadRow } from "../leadIndex";
+import { money } from "../util";
+import { LEAD_LABEL, type Answer, type Claim, type Source, type UnknownField } from "./schema";
 
-export const money = (n: number) => `CA$${Math.round(n).toLocaleString("en-CA")}`;
-
-/** The government row at `line` as a citable source. */
-export function govSource(key: string, line: number, l: ProfileLine): GovSource {
-  return l.kind === "grant"
-    ? {
-        kind: "gov_grant",
-        key,
-        line,
-        date: l.date,
-        department: l.department,
-        programme: l.programme,
-        value: l.value,
-        ref: l.ref,
-      }
-    : {
-        kind: "gov_contract",
-        key,
-        line,
-        date: l.date,
-        department: l.department,
-        category: l.description,
-        value: l.value,
-        ref: l.ref,
-      };
-}
-
-const clip = (s: string, n = 120) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
 
 /** One plain sentence for a government row. */
-export function describeLine(l: ProfileLine): string {
-  const when = l.date || "undated";
-  if (l.kind === "contract")
-    return `${l.department} contract (${when}, ${money(l.value)}) in the category "${clip(l.description, 90)}"`;
-  const what = l.title ? `, "${clip(l.title, 90)}"` : "";
-  return `${l.department} grant (${when}, ${money(l.value)}) under ${clip(l.programme || "an unnamed programme", 80)}${what}`;
+function describeLine(l: LeadLine): string {
+  const facts = `${l.department} ${l.kind} (${l.date || "undated"}, ${money(l.value)})`;
+  if (l.kind === "contract") return `${facts} in the category "${clip(l.description, 90)}"`;
+  const title = l.title ? `, "${clip(l.title, 90)}"` : "";
+  return `${facts} under ${clip(l.programme || "an unnamed programme", 80)}${title}`;
 }
 
 const RULE_TEXT: Record<string, string> = {
@@ -71,83 +39,73 @@ const RULE_TEXT: Record<string, string> = {
   "D:judge-only": "was judged a possible lead by the triage reader but has no rule evidence",
 };
 
-export function ruleText(e: TierEvidence): string {
-  return RULE_TEXT[e.rule] ?? e.rule;
-}
-
-export interface CardInput {
-  row: LeadRow;
-  lines: readonly ProfileLine[];
-  matchedOn: LeadCard["matchedOn"];
-  score: number;
+/** City names that differ only in case or accents are one city (MONTRÉAL, Montreal). */
+function distinctCities(cities: string[]): string[] {
+  const folded = cities.map((c) => foldAccents(c).toLowerCase());
+  return cities.filter((_, i) => folded.indexOf(folded[i]!) === i);
 }
 
 /** Build a card. Claims are limited to what the stored rows support. */
-export function buildCard({ row, lines, matchedOn, score }: CardInput): LeadCard {
-  const src = (i: number): GovSource => govSource(row.key, i, lines[i]!);
+export function buildCard(
+  row: LeadRow,
+  lines: readonly LeadLine[],
+  matchedOn: ReturnType<typeof matchedFields> = [],
+  score = 0,
+) {
+  /** The government rows as citable sources: three at most. */
+  const cite = (from: readonly number[]): Source[] =>
+    from.slice(0, 3).map((line) => {
+      const { kind, date, department, programme, description, value, ref } = lines[line]!;
+      const base = { key: row.key, line, date, department };
+      return kind === "grant"
+        ? { kind: "gov_grant", ...base, programme, value, ref }
+        : { kind: "gov_contract", ...base, category: description, value, ref };
+    });
+  const linesWhere = (test: (l: LeadLine) => boolean) =>
+    lines.flatMap((l, i) => (test(l) ? [i] : []));
   const claims: Claim[] = [];
+  const claim = (from: readonly number[], text: string) => {
+    if (from.length) claims.push({ text, sources: cite(from) });
+  };
 
-  // Why it is on the list: one claim per distinct rule, citing up to three rows.
-  const byRule = new Map<string, number[]>();
-  for (const e of row.tierEvidence)
-    if (e.line !== null && e.line < lines.length) {
-      const arr = byRule.get(e.rule) ?? [];
-      if (!arr.includes(e.line)) arr.push(e.line);
-      byRule.set(e.rule, arr);
-    }
-  for (const [rule, ls] of byRule) {
-    const first = lines[ls[0]!]!;
-    const extra =
-      ls.length > 1 ? ` (and ${ls.length - 1} more row${ls.length > 2 ? "s" : ""})` : "";
-    claims.push({
-      text: `${ruleText({ rule, line: ls[0]! })}: ${describeLine(first)}${extra}`,
-      sources: ls.slice(0, 3).map(src),
-    });
+  // Why it is on the list: one claim per distinct rule.
+  const tierRules = [...new Set(row.tierEvidence.map((e) => e.rule))];
+  for (const rule of tierRules) {
+    const fired = new Set(row.tierEvidence.filter((e) => e.rule === rule).map((e) => e.line));
+    const from = [...fired].filter((line) => line !== null && line < lines.length) as number[];
+    if (!from.length) continue;
+    const more = from.length > 1 ? ` (and ${count(from.length - 1, "more row")})` : "";
+    claim(from, `${RULE_TEXT[rule] ?? rule}: ${describeLine(lines[from[0]!]!)}${more}`);
   }
-  if (row.tierEvidence.some((e) => e.rule === "5:large-defence-total")) {
-    const dnd = lines.map((l, i) => ({ l, i })).filter(({ l }) => l.ownerOrg === "dnd-mdn");
-    if (dnd.length)
-      claims.push({
-        text: `National Defence contracts total ${money(row.dndContractValue)} across ${row.contractCount} contract rows (stored rows shown)`,
-        sources: dnd.slice(0, 3).map(({ i }) => src(i)),
-      });
-  }
-  // Topic tags: the row where the tag's word appeared.
-  for (const t of row.tagEvidence.slice(0, 6)) {
-    if (t.line >= lines.length) continue;
-    claims.push({
-      text: `Topic "${TAGS[t.tag as TagId]?.label ?? t.tag}": the word "${t.term}" appears in this row`,
-      sources: [src(t.line)],
-    });
-  }
+  if (tierRules.includes("5:large-defence-total"))
+    claim(
+      linesWhere((l) => l.ownerOrg === "dnd-mdn"),
+      `National Defence contracts total ${money(row.dndContractValue)} across ${count(row.contractCount, "contract")} (stored rows shown)`,
+    );
+  for (const { tag, line, term } of row.tagEvidence.slice(0, 6))
+    claim([line], `Topic "${TAG_LABELS[tag]}": the word "${term}" appears in this row`);
+
   // First appearance and money.
-  if (lines.length) {
-    const dated = lines
-      .map((l, i) => ({ d: l.date, i }))
-      .filter((x) => x.d)
-      .sort((a, b) => (a.d < b.d ? -1 : 1));
-    if (dated.length)
-      claims.push({
-        text: `Earliest government row held for this company is dated ${dated[0]!.d}${
-          row.firstDate && row.firstDate !== dated[0]!.d
-            ? ` (the full record starts ${row.firstDate})`
-            : ""
-        }; this is the first appearance in the data, not the founding date`,
-        sources: [src(dated[0]!.i)],
-      });
-    const grants = lines.map((l, i) => ({ l, i })).filter(({ l }) => l.kind === "grant");
-    if (grants.length)
-      claims.push({
-        text: `${row.grantAgreements} grant agreement${row.grantAgreements === 1 ? "" : "s"} totalling ${money(row.grantValue)}${row.firstTimeGrantRecipient ? " (first-time recipient)" : ""}; ${grants.length} row${grants.length === 1 ? "" : "s"} shown`,
-        sources: grants.slice(0, 3).map(({ i }) => src(i)),
-      });
-    const contracts = lines.map((l, i) => ({ l, i })).filter(({ l }) => l.kind === "contract");
-    if (contracts.length)
-      claims.push({
-        text: `${row.contractCount} government contract${row.contractCount === 1 ? "" : "s"} totalling ${money(row.contractValue)}; ${contracts.length} row${contracts.length === 1 ? "" : "s"} shown`,
-        sources: contracts.slice(0, 3).map(({ i }) => src(i)),
-      });
-  }
+  const dated = linesWhere((l) => !!l.date).sort((a, b) =>
+    lines[a]!.date < lines[b]!.date ? -1 : 1,
+  );
+  const earliest = dated.length ? lines[dated[0]!]!.date : "";
+  const before =
+    row.firstDate && row.firstDate !== earliest ? ` (the full record starts ${row.firstDate})` : "";
+  claim(
+    dated.slice(0, 1),
+    `Earliest government row held for this company is dated ${earliest}${before}; this is the first appearance in the data, not the founding date`,
+  );
+  const grants = linesWhere((l) => l.kind === "grant");
+  claim(
+    grants,
+    `${count(row.grantAgreements, "grant agreement")} totalling ${money(row.grantValue)}${row.firstTimeGrantRecipient ? " (first-time recipient)" : ""}; ${count(grants.length, "row")} shown`,
+  );
+  const contracts = linesWhere((l) => l.kind === "contract");
+  claim(
+    contracts,
+    `${count(row.contractCount, "government contract")} totalling ${money(row.contractValue)}; ${count(contracts.length, "row")} shown`,
+  );
 
   const unknowns: UnknownField[] = [
     { field: "founding year", state: "not_researched" },
@@ -171,10 +129,10 @@ export function buildCard({ row, lines, matchedOn, score }: CardInput): LeadCard
     key: row.key,
     name: row.name,
     location:
-      [dedupeCities(row.cities).join(", "), row.provinces.join(", ")].filter(Boolean).join(" ") ||
+      [distinctCities(row.cities).join(", "), row.provinces.join(", ")].filter(Boolean).join(" ") ||
       "location not in the data",
-    tier: row.tier as "A" | "B" | "C" | "D",
-    tierRules: [...new Set(row.tierEvidence.map((e) => e.rule))],
+    tier: row.tier as LeadTier,
+    tierRules,
     tags: row.tags,
     firstSeen: row.firstDate,
     firstGrantDate: row.firstGrantDate,
@@ -195,46 +153,45 @@ export function buildCard({ row, lines, matchedOn, score }: CardInput): LeadCard
     label: LEAD_LABEL,
   };
 }
+export type LeadCard = ReturnType<typeof buildCard>;
 
-const sourceMd = (s: Source): string =>
-  s.kind === "web"
-    ? `[web: ${s.title}](${s.url}) (accessed ${s.accessed})`
-    : `${s.kind === "gov_grant" ? "grant" : "contract"} \`${s.key}\` line ${s.line} (${s.date}, ${s.department}, ${s.kind === "gov_grant" ? s.programme || "no programme" : s.category}, ${money(s.value)}, ref ${s.ref})`;
+// ---- Markdown ------------------------------------------------------------------------------------
 
-export function claimMd(c: Claim): string {
-  return `- ${c.text}\n${c.sources.map((s) => `  - source: ${sourceMd(s)}`).join("\n")}`;
+function sourceMd(s: Source): string {
+  if (s.kind === "web") return `[web: ${s.title}](${s.url}) (accessed ${s.accessed})`;
+  const [kind, under] =
+    s.kind === "gov_grant" ? ["grant", s.programme || "no programme"] : ["contract", s.category];
+  return `${kind} \`${s.key}\` line ${s.line} (${s.date}, ${s.department}, ${under}, ${money(s.value)}, ref ${s.ref})`;
 }
 
-export function unknownsMd(u: UnknownField[]): string {
-  if (!u.length) return "";
-  const word = {
-    unknown: "unknown",
-    not_found: "not found",
-    not_researched: "not researched",
-  } as const;
-  return `Unknown: ${u.map((x) => `${x.field} (${word[x.state]}${x.note ? `: ${x.note}` : ""})`).join("; ")}`;
+const claimMd = (c: Claim) =>
+  [`- ${c.text}`, ...c.sources.map((s) => `  - source: ${sourceMd(s)}`)].join("\n");
+
+function unknownsMd(unknowns: UnknownField[]): string {
+  if (!unknowns.length) return "";
+  const each = unknowns.map(
+    (u) => `${u.field} (${u.state.replace("_", " ")}${u.note ? `: ${u.note}` : ""})`,
+  );
+  return `Unknown: ${each.join("; ")}`;
 }
 
 export function cardMd(c: LeadCard): string {
-  const t = c.totals;
+  const { totals: t, triage } = c;
   return [
     `### ${c.name} — tier ${c.tier}`,
     `*${LEAD_LABEL}.* ${c.location}. Key \`${c.key}\`.`,
     `First seen in government data: ${c.firstSeen ?? "unknown"}${c.firstTimeGrantRecipient ? "; first-time grant recipient" : ""}. Grants ${money(t.grantValue)} (${t.grantCount}), contracts ${money(t.contractValue)} (${t.contractCount}).${c.tags.length ? ` Tags: ${c.tags.join(", ")}.` : ""}`,
-    c.triage.verdict
-      ? `Triage reader (an AI opinion, not evidence): ${c.triage.verdict}${c.triage.reason ? ` — ${c.triage.reason}` : ""}${c.triage.judgeSaidNo ? " (the reader said no; kept because of the rule evidence)" : ""}.`
-      : "",
-    "",
+    triage.verdict &&
+      `Triage reader (an AI opinion, not evidence): ${triage.verdict}${triage.reason ? ` — ${triage.reason}` : ""}${triage.judgeSaidNo ? " (the reader said no; kept because of the rule evidence)" : ""}.`,
     ...c.claims.map(claimMd),
-    "",
     unknownsMd(c.unknowns),
   ]
-    .filter((x) => x !== "")
+    .filter(Boolean)
     .join("\n");
 }
 
-export function answerMd(a: Answer): string {
-  return [
+export const answerMd = (a: Answer): string =>
+  [
     `## ${a.question}`,
     `*${LEAD_LABEL}.*`,
     "",
@@ -254,15 +211,3 @@ export function answerMd(a: Answer): string {
       ? ["### Searches run", ...a.searchesRun.map((s) => `- \`${s}\``), ""]
       : []),
   ].join("\n");
-}
-
-/** City names that differ only in case or accents are one city (MONTRÉAL, Montreal). */
-function dedupeCities(cities: string[]): string[] {
-  const seen = new Set<string>();
-  return cities.filter((c) => {
-    const k = c.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
-    if (seen.has(k)) return false;
-    seen.add(k);
-    return true;
-  });
-}

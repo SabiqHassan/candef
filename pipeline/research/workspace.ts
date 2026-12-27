@@ -5,117 +5,120 @@
  * the owner in their own terminal, writes anything to research/. Building the page is read-only.
  */
 import { resolve } from "node:path";
-import type {
-  Acquisition,
-  Agreement,
-  Assertion,
-  Corpus,
-  FinancingRound,
-} from "../../src/domain/schema/corpus";
+import type { Agreement, Corpus, Evidence } from "../../src/domain/schema/corpus";
 import { PREDICATE_LABEL } from "../compile/compile";
 import { FactIndex } from "../compile/facts";
+import { CHECK_LABEL, type Check, type CheckedRecord } from "./check/check";
+import { citer } from "./check/claims";
+import type { CheckFile } from "./check/run";
 import { reviewUnits, workspaceFingerprint, type ReviewUnit } from "./decisions";
 import { govCheckHtml, readGovCheck } from "./govCheck";
 import { loadResearchCorpus } from "./load";
-import { esc, evidenceList, needlesFor } from "./report";
-import { summaryOf } from "./workspaceSummary";
-import type { TierRecord } from "./tiers/rules";
-import type { TiersFile } from "./tiers/run";
+import { type OwnerRecord, ownerRecords } from "./records";
+import { esc, evidenceLister, items, needlesFor, participant, roundNeedles } from "./report";
+import { programOf, summaryOf } from "./workspaceSummary";
+
+/**
+ * A short list for one sitting: only these records are shown, each with the preparer's
+ * recommendation. A recommendation is never a decision: nothing is marked until the owner clicks.
+ */
+export interface WorkspaceShortlist {
+  title: string;
+  /** Record ID to the reason approving it is recommended; null = shown without a recommendation. */
+  records: Record<string, string | null>;
+}
 
 /** A value written out in full for checking (no truncation: the owner reviews the exact value). */
 function show(value: unknown): string {
   if (value === null || value === undefined) return `<i>none</i>`;
   if (typeof value !== "object") return esc(value);
   if (Array.isArray(value)) return value.map(show).join(", ");
-  return `<dl class="kv">${Object.entries(value as Record<string, unknown>)
+  return `<dl class="kv">${Object.entries(value)
     .filter(([, v]) => v !== null && v !== undefined && v !== "")
     .map(([k, v]) => `<dt>${esc(k)}</dt><dd>${show(v)}</dd>`)
     .join("")}</dl>`;
 }
 
+const FAMILY: Record<Agreement["family"], string> = {
+  procurement: "Procurement contract",
+  grant_contribution: "Grant or contribution",
+  other_transfer: "Other transfer payment",
+  partnership: "Partnership",
+};
+
+interface Claim {
+  title: string;
+  body: string;
+  evidence: Evidence[];
+  /** Texts the saved copy should contain. */
+  needles?: string[];
+}
+
 function claimOf(
-  unit: ReviewUnit,
-  corpus: Corpus,
+  { kind, record }: OwnerRecord,
   facts: FactIndex,
   name: (id: string) => string,
-): { title: string; body: string; evidence: Assertion["evidence"]; needles: string[] } {
-  switch (unit.kind) {
+): Claim {
+  const { evidence } = record;
+  switch (kind) {
     case "assertion": {
-      const a = corpus.assertions.find((x) => x.id === unit.id)!;
-      const current = facts.fact(a.subjectId, a.predicate);
+      const current = facts.fact(record.subjectId, record.predicate);
       const now =
         current.state === "verified"
-          ? `Currently published: ${show(current.value)}`
-          : `Currently published: <i>nothing (${esc(current.state.replace("_", " "))})</i>`;
+          ? show(current.value)
+          : `<i>nothing (${esc(current.state.replace("_", " "))})</i>`;
+      const interpretation =
+        record.epistemic === "analyst_interpretation"
+          ? ' <span class="tag">Analyst interpretation</span>'
+          : "";
+      const replaces = record.supersedes
+        ? ` · replaces <code>${esc(record.supersedes)}</code>`
+        : "";
       return {
-        title: `${PREDICATE_LABEL[a.predicate] ?? a.predicate}${a.epistemic === "analyst_interpretation" ? ' <span class="tag">Analyst interpretation</span>' : ""}`,
-        body: `<div class="value">${show(a.value)}</div><p class="muted">${now}${a.supersedes ? ` · replaces <code>${esc(a.supersedes)}</code>` : ""}</p>`,
-        evidence: a.evidence,
-        needles: needlesFor(a.value),
+        title: `${PREDICATE_LABEL[record.predicate] ?? record.predicate}${interpretation}`,
+        body: `<div class="value">${show(record.value)}</div><p class="muted">Currently published: ${now}${replaces}</p>`,
+        evidence,
+        needles: needlesFor(record.value),
       };
     }
     case "round": {
-      const r = corpus.rounds.find((x) => x.id === unit.id)! as FinancingRound;
+      const disclosures = record.disclosures.map(
+        (d) =>
+          `${esc(d.date)}, ${esc(d.kind)}: <b>${esc(d.amount.asStated)}</b> (${esc(d.amount.currency)}, ${esc(d.amountBasis)})`,
+      );
+      const participants = record.participations.map(
+        (p) => participant(p) + (p.investorId ? ` → ${esc(name(p.investorId))}` : ""),
+      );
       return {
-        title: `Financing round: ${esc(r.roundLabelAsStated ?? r.stage ?? "unlabelled")} (${esc(r.eventState)})`,
-        body: `<p class="muted">Approving or rejecting the round includes its disclosures and participants.</p><h4>Disclosures</h4><ul>${r.disclosures
-          .map(
-            (d) =>
-              `<li>${esc(d.date)}, ${esc(d.kind)}: <b>${esc(d.amount.asStated)}</b> (${esc(d.amount.currency)}, ${esc(d.amountBasis)})</li>`,
-          )
-          .join("")}</ul><h4>Participants</h4><ul>${r.participations
-          .map(
-            (p) =>
-              `<li>${esc(p.reportedName)} (${esc(p.role)})${p.investorId ? ` → ${esc(name(p.investorId))}` : ""}</li>`,
-          )
-          .join("")}</ul>`,
-        evidence: r.evidence,
-        needles: [
-          ...(r.roundLabelAsStated ? [r.roundLabelAsStated] : []),
-          ...r.disclosures.map((d) => d.amount.asStated).filter((t) => /\d/.test(t)),
-        ],
+        title: `Financing round: ${esc(record.roundLabelAsStated ?? record.stage ?? "unlabelled")} (${esc(record.eventState)})`,
+        body: `<p class="muted">Approving or rejecting the round includes its disclosures and participants.</p><h4>Disclosures</h4><ul>${items(disclosures)}</ul><h4>Participants</h4><ul>${items(participants)}</ul>`,
+        evidence,
+        needles: roundNeedles(record),
       };
     }
     case "agreement": {
-      const g = corpus.agreements.find((x) => x.id === unit.id)! as Agreement;
-      const program = g.externalIds.find((x) => x.system === "tbs-grants:program")?.value;
+      const program = programOf(record);
+      const source = record.sourceClassification;
+      const parties = record.parties.map(
+        (p) =>
+          `${esc(p.role)}: ${esc(p.reportedName)} → ${esc(name(p.orgId))} (${esc(p.evidenceStrength.replace(/_/g, " "))})`,
+      );
+      const rows = record.disclosureRows.map(
+        (row) =>
+          `${esc(row.reportingPeriod)} ${esc(row.instrument)}: total <b>${esc(row.totalValue ?? "not stated")}</b>${row.amendmentValue ? ` (change ${esc(row.amendmentValue)})` : ""}`,
+      );
       return {
-        title: `${
-          (
-            {
-              procurement: "Procurement contract",
-              grant_contribution: "Grant or contribution",
-              other_transfer: "Other transfer payment",
-              partnership: "Partnership",
-            } as const
-          )[g.family]
-        }: ${esc(g.title)}`,
-        body: `${program ? `<p>Program: <b>${esc(program)}</b></p>` : ""}${g.sourceClassification ? `<p>Source classification: <b>${esc(g.sourceClassification.label)}</b> (${esc(g.sourceClassification.code)}). This is not a grant, contribution or purchase; the value is a stated agreement amount, not a confirmed payment.</p>` : ""}<h4>Parties</h4><ul>${g.parties
-          .map(
-            (p) =>
-              `<li>${esc(p.role)}: ${esc(p.reportedName)} → ${esc(name(p.orgId))} (${esc(p.evidenceStrength.replace(/_/g, " "))})</li>`,
-          )
-          .join(
-            "",
-          )}</ul><h4>Disclosure rows (cumulative, ${esc(g.currency)})</h4><ul>${g.disclosureRows
-          .map(
-            (row) =>
-              `<li>${esc(row.reportingPeriod)} ${esc(row.instrument)}: total <b>${esc(row.totalValue ?? "not stated")}</b>${row.amendmentValue ? ` (change ${esc(row.amendmentValue)})` : ""}</li>`,
-          )
-          .join("")}</ul>`,
-        evidence: g.evidence,
-        needles: [],
+        title: `${FAMILY[record.family]}: ${esc(record.title)}`,
+        body: `${program ? `<p>Program: <b>${esc(program)}</b></p>` : ""}${source ? `<p>Source classification: <b>${esc(source.label)}</b> (${esc(source.code)}). This is not a grant, contribution or purchase; the value is a stated agreement amount, not a confirmed payment.</p>` : ""}<h4>Parties</h4><ul>${items(parties)}</ul><h4>Disclosure rows (cumulative, ${esc(record.currency)})</h4><ul>${items(rows)}</ul>`,
+        evidence,
       };
     }
-    case "acquisition": {
-      const q = corpus.acquisitions.find((x) => x.id === unit.id)! as Acquisition;
+    case "acquisition":
       return {
-        title: `Acquisition: ${esc(name(q.targetId))} by ${esc(name(q.acquirerId))}`,
-        body: `<div class="value">${show({ history: q.history, consideration: q.consideration })}</div>`,
-        evidence: q.evidence,
-        needles: [],
+        title: `Acquisition: ${esc(name(record.targetId))} by ${esc(name(record.acquirerId))}`,
+        body: `<div class="value">${show({ history: record.history, consideration: record.consideration })}</div>`,
+        evidence,
       };
-    }
   }
 }
 
@@ -155,6 +158,20 @@ const SCRIPT = String.raw`
   const units = [...document.querySelectorAll("section.unit")];
   const byId = new Map(units.map((u) => [u.dataset.id, u]));
 
+  // Saved and imported decisions can come from an earlier check, which drew another audit sample. An
+  // audit card asks "correct or wrong", the others "approve or reject": what the card does not ask is
+  // turned into its answer or left open. An "approve" never becomes an audit answer.
+  function fitting(u, decision) {
+    const turned = u.dataset.section === "audit" ? { reject: "wrong" } : { confirm: "approve", wrong: "reject" };
+    const value = turned[decision] || decision;
+    const asked = [...u.querySelectorAll("input[type=radio]")].some((r) => r.value === value && !r.disabled);
+    return asked ? value : undefined;
+  }
+  for (const u of units) {
+    const s = state[u.dataset.id];
+    if (s && s.decision) s.decision = fitting(u, s.decision);
+  }
+
   function render(u) {
     const s = state[u.dataset.id] || {};
     u.dataset.state = s.decision || "";
@@ -172,7 +189,7 @@ const SCRIPT = String.raw`
       a + " approve · " + r + " reject · " + (units.length - a - r) + " undecided of " + units.length;
   }
   // Search text is lower-cased once per unit, on first use: rebuilding it for every unit on every
-  // keystroke cost seconds at a few thousand claims (bench/stress/probe-workspace-browser.ts).
+  // keystroke cost seconds at a few thousand claims.
   const haystack = new Array(units.length);
   const text = (i) => (haystack[i] ??= units[i].textContent.toLowerCase());
   const headings = [...document.querySelectorAll("h2[data-org]")];
@@ -221,6 +238,16 @@ const SCRIPT = String.raw`
   let searching = 0;
   document.getElementById("f-q").addEventListener("input", () => { clearTimeout(searching); searching = setTimeout(filter, 120); });
 
+  // Short list only: one click by the owner marks every still-undecided recommended claim. It does
+  // not count as opening a source, so apply-decisions still asks about those.
+  const accept = document.getElementById("accept");
+  if (accept) accept.addEventListener("click", () => {
+    for (const u of units) {
+      const s = (state[u.dataset.id] = state[u.dataset.id] || {});
+      if (u.dataset.recommend === "approve" && !s.decision) { s.decision = "approve"; render(u); }
+    }
+    save(); progress(); filter();
+  });
   document.getElementById("export").addEventListener("click", () => {
     const decisions = [];
     const missing = [];
@@ -265,7 +292,7 @@ const SCRIPT = String.raw`
       for (const d of [...(file.decisions || []), ...audit]) {
         const u = byId.get(d.id);
         if (!u || u.dataset.hash !== d.hash) { changed++; continue; }
-        state[d.id] = { decision: d.decision, reason: d.reason, opened: d.sourceOpened };
+        state[d.id] = { decision: fitting(u, d.decision), reason: d.reason, opened: d.sourceOpened };
         render(u); restored++;
       }
       save(); progress(); filter();
@@ -277,68 +304,128 @@ const SCRIPT = String.raw`
 })();
 `;
 
-/** Tier result block shown on a unit when the workspace is built from a tiers batch. */
-function tierHtml(t: TierRecord): string {
-  const rules = t.rules
-    .map(
-      (r) =>
-        `<li><b>${esc(r.rule)}</b> <span class="${r.result === "pass" ? "ok" : r.result === "fail" ? "bad" : "warn"}">${esc(r.result)}</span>: ${esc(r.reason)}</li>`,
-    )
-    .join("");
-  const values = t.values
-    .map(
-      (v) =>
-        `<li>${esc(v.part)} <code>${esc(v.value)}</code>: ${v.found ? `<span class="ok">found</span> in <code>${esc(v.sourceId)}@${esc(v.captureId)}</code> at offset ${esc(v.offset)}` : '<span class="bad">not found</span>'}</li>`,
-    )
-    .join("");
-  return `<div class="rowcheck"><h4>Tier ${t.tier}: ${esc(t.status)} (${esc(t.route)})</h4>${rules ? `<ul>${rules}</ul>` : ""}${values ? `<h4>Values in saved copies</h4><ul>${values}</ul>` : ""}${t.dependsOn.length ? `<p class="muted">Depends on anchors: ${t.dependsOn.map((d) => `<code>${esc(d)}</code>`).join(", ")}</p>` : ""}${t.projected ? `<p class="muted">After the reviewed migration: ${esc(t.projected.status)}</p>` : ""}</div>`;
-}
-
-export function buildWorkspace(
-  root: string,
-  options: { today: string; cacheDir: string; tiers?: TiersFile },
-): string {
-  const cacheDir = resolve(options.cacheDir);
-  const loaded = loadResearchCorpus(root);
-  if (!loaded.corpus)
-    throw new Error(
-      `research/ does not load: ${loaded.issues.map((i) => `${i.file}: ${i.message}`).join("; ")}`,
-    );
-  const corpus = loaded.corpus;
-  const facts = new FactIndex(corpus, options.today);
-  const sources = new Map(corpus.sources.map((s) => [s.id, s]));
-  const orgName = new Map(corpus.organizations.map((o) => [o.id, o.name]));
-  const name = (id: string) => orgName.get(id) ?? id;
-  // Department names for row locators, from recorded tbs-owner-org identifiers (display only).
-  const departmentNames = new Map<string, string>();
+/** Department names for row locators, from recorded tbs-owner-org identifiers (display only). */
+function departmentNames(corpus: Corpus, name: (id: string) => string) {
+  const names = new Map<string, string>();
   for (const a of corpus.assertions) {
     const v = a.value as { system?: string; value?: string } | null;
     if (a.predicate === "registry_id" && v?.system === "tbs-owner-org" && v.value)
-      departmentNames.set(v.value, name(a.subjectId));
+      names.set(v.value, name(a.subjectId));
   }
-  const departments = (code: string) => departmentNames.get(code);
-  const tiers = options.tiers;
-  const tierOf = new Map((tiers?.records ?? []).map((r) => [r.id, r]));
-  const sampled = new Set(tiers?.audit ?? []);
-  /** With a tiers batch, only tier 3 items, exceptions and the audit sample need the owner. */
-  const sectionOf = (id: string): "tier3" | "exception" | "audit" | null => {
-    if (!tiers) return null;
-    if (sampled.has(id)) return "audit";
-    const t = tierOf.get(id);
-    return t?.status === "judgement" ? "tier3" : t?.status === "exception" ? "exception" : null;
-  };
-  const allUnits = reviewUnits(corpus, options.today);
-  const units = tiers ? allUnits.filter((u) => sectionOf(u.id) !== null) : allUnits;
+  return (code: string) => names.get(code);
+}
+
+const RESULT_CLASS: Record<Check["result"], string> = {
+  pass: "ok",
+  waived: "ok",
+  needs_you: "warn",
+  unanswered: "warn",
+  fix_first: "bad",
+};
+const RESULT_WORD: Record<Check["result"], string> = {
+  pass: "passed",
+  waived: "not needed",
+  needs_you: "look at this",
+  unanswered: "still open",
+  fix_first: "failed",
+};
+
+/** What the check found, shown on a unit of the check's page. */
+function checkHtml({ checks, dependsOn }: CheckedRecord): string {
+  const lines = checks.map(
+    (c) =>
+      `<b>${esc(CHECK_LABEL[c.check])}</b>: <span class="${RESULT_CLASS[c.result]}">${RESULT_WORD[c.result]}</span>. ${esc(c.reason)}`,
+  );
+  const anchors = dependsOn.map((d) => `<code>${esc(d)}</code>`).join(", ");
+  return `<div class="rowcheck"><h4>The check</h4><ul>${items(lines)}</ul>${anchors && `<p class="muted">Approved only together with ${anchors}.</p>`}</div>`;
+}
+
+/** The recommendation at the top of a unit on the check's page. */
+function adviceHtml({ result, recommended, reason }: CheckedRecord, audited: boolean): string {
+  if (audited)
+    return `<p class="verify"><b>Audit.</b> Code says this record is right. Open its source and see for yourself.</p>`;
+  const lead = {
+    passes: "Passes: accept.",
+    needs_you: recommended ? "Needs you. Recommended: approve." : "Needs you: read this one.",
+    fix_first: "Fix first: cannot be approved here.",
+  }[result];
+  return `<p class="verify"><b>${lead}</b> ${esc(reason)}</p>`;
+}
+
+/** The parts of the check's page, in the order the owner works through them. */
+const CHECK_SECTIONS = [
+  {
+    id: "audit",
+    title: "Audit: check these yourself",
+    help: "Drawn by the batch itself from the records that passed. Open each source and compare. One wrong record refuses every record that passed.",
+  },
+  {
+    id: "needs_you",
+    title: "Needs you",
+    help: "Your decision by nature, or a check that a person has to settle.",
+  },
+  {
+    id: "passes",
+    title: "Passes",
+    help: "Every check passed. They are accepted only if the whole audit is correct.",
+  },
+  {
+    id: "fix_first",
+    title: "Fix first",
+    help: "Homework for Claude, not a question for you. You can reject one; none can be approved.",
+  },
+];
+
+const radio = (id: string, value: string, label: string, state = "") =>
+  `<label><input type="radio" name="d-${esc(id)}" value="${value}"${state}> ${label}</label>`;
+
+export function buildWorkspace(
+  root: string,
+  options: {
+    today: string;
+    cacheDir: string;
+    /** Adds the check's results, and shows only the records it covered. */
+    check?: CheckFile;
+    shortlist?: WorkspaceShortlist;
+  },
+): string {
+  const { today, check, shortlist } = options;
+  const cacheDir = resolve(options.cacheDir);
+  const { corpus, issues } = loadResearchCorpus(root);
+  if (!corpus)
+    throw new Error(
+      `research/ does not load: ${issues.map((i) => `${i.file}: ${i.message}`).join("; ")}`,
+    );
+  const facts = new FactIndex(corpus, today);
+  const orgName = new Map(corpus.organizations.map((o) => [o.id, o.name]));
+  const name = (id: string) => orgName.get(id) ?? id;
+  const evidence = evidenceLister(corpus, cacheDir, departmentNames(corpus, name));
+  const records = new Map(ownerRecords(corpus).map((r) => [r.record.id, r]));
+
+  const checked = new Map(check?.records.map((r) => [r.id, r]));
+  const sampled = new Set(check?.audit);
+  const sectionOf = (id: string) => (sampled.has(id) ? "audit" : checked.get(id)?.result);
+  const cite = citer(corpus);
+  let units = reviewUnits(corpus, today);
+  if (shortlist) {
+    const open = new Set(units.map((u) => u.id));
+    const missing = Object.keys(shortlist.records).filter((id) => !open.has(id));
+    if (missing.length) throw new Error(`not proposed records: ${missing.join(", ")}`);
+    units = units.filter((u) => u.id in shortlist.records);
+  }
+  if (check) units = units.filter((u) => checked.has(u.id));
+  const recommended = (u: ReviewUnit) =>
+    check
+      ? !sampled.has(u.id) && checked.get(u.id)!.recommended
+      : u.approvable && shortlist?.records[u.id];
   const govCheck = readGovCheck(cacheDir);
-  const fingerprint = workspaceFingerprint(units, options.today);
+  const fingerprint = workspaceFingerprint(units, today);
   const meta = JSON.stringify({
     fingerprint,
-    generatedAt: options.today,
-    ...(tiers ? { batch: tiers.batch } : {}),
+    generatedAt: today,
+    ...(check ? { batch: check.batch } : {}),
   }).replace(/</g, "\\u003c");
 
-  const byOrg = new Map<string, ReviewUnit[]>();
-  for (const u of units) byOrg.set(u.orgId, [...(byOrg.get(u.orgId) ?? []), u]);
   // Companies whose eligibility record says "excluded" are never published, so approving their
   // claims changes nothing the public sees: they go last and are marked, saving review time.
   const excluded = new Set(
@@ -350,77 +437,74 @@ export function buildWorkspace(
       )
       .map((x) => x.subjectId),
   );
-  const orgs = [...byOrg.keys()].sort(
+  const orgs = [...new Set(units.map((u) => u.orgId))].sort(
     (a, b) => Number(excluded.has(a)) - Number(excluded.has(b)) || name(a).localeCompare(name(b)),
   );
 
-  const body: string[] = [];
-  const SECTIONS: readonly (readonly [ReturnType<typeof sectionOf>, string, string])[] = tiers
-    ? [
-        [
-          "tier3",
-          "Owner judgement (tier 3)",
-          "Assessments, identity anchors, corporate structure, analyst interpretations and records resting on T3/T4 sources. Decide each one.",
-        ],
-        [
-          "exception",
-          "Exceptions (tiers 1 and 2)",
-          "A fixed rule failed. The failed rule and its reason are shown; approve only after checking the source yourself.",
-        ],
-        [
-          "audit",
-          "Audit sample",
-          "Randomly drawn from the records that passed, seeded by the batch hash. Check each against its source: one wrong record refuses the whole batch.",
-        ],
-      ]
-    : [[null, "", ""]];
-  for (const [section, title, help] of SECTIONS) {
-    if (section)
-      body.push(
-        `<h2 class="section">${esc(title)} <small class="muted">${units.filter((u) => sectionOf(u.id) === section).length}</small></h2><p class="muted">${esc(help)}</p>`,
-      );
-    for (const orgId of orgs) {
-      const list = byOrg.get(orgId)!.filter((u) => sectionOf(u.id) === section);
-      if (!list.length) continue;
-      body.push(
-        `<h2 data-org="${esc(orgId)}">${esc(name(orgId))} <small class="muted">${list.length} claim(s)</small>${excluded.has(orgId) ? ' <small class="warn">Excluded from the dataset: approving these claims publishes nothing; review last</small>' : ""}</h2>`,
-      );
-      for (const u of list) {
-        const c = claimOf(u, corpus, facts, name);
-        body.push(`<section class="unit" data-id="${esc(u.id)}" data-kind="${esc(u.kind)}" data-hash="${esc(u.hash)}" data-org="${esc(orgId)}"${sectionOf(u.id) ? ` data-section="${sectionOf(u.id)}"` : ""}>
-<h3>${c.title}</h3>${summaryOf(u, corpus, name) ? `<p class="verify"><b>You are verifying:</b> ${esc(summaryOf(u, corpus, name)!)}</p>` : ""}${c.body}
-<h4>Evidence</h4>${evidenceList(c.evidence, sources, cacheDir, c.needles, departments)}${u.kind === "agreement" ? govCheckHtml(govCheck, u.id) : ""}
-<p>${u.approvable ? '<span class="ok">Evidence rule passes</span>' : '<span class="bad">Fails its evidence rule: it can be rejected, not approved</span>'} · <span class="opened muted">Source not opened yet</span> · <code>${esc(u.id)}</code></p>
-${tierOf.has(u.id) ? tierHtml(tierOf.get(u.id)!) : ""}
-<fieldset><legend class="visually-hidden">Decision for ${esc(u.id)}</legend>
+  const unitHtml = (u: ReviewUnit) => {
+    const id = esc(u.id);
+    const record = records.get(u.id)!;
+    const claim = claimOf(record, facts, name);
+    const reason = recommended(u);
+    const section = sectionOf(u.id);
+    const result = checked.get(u.id);
+    const approvable = u.approvable && result?.result !== "fix_first";
+    // Datasets are cited as one huge file: these links open the cited rows themselves.
+    const rows = result ? record.record.evidence.map(cite).filter((c) => c.row) : [];
+    const advice = result
+      ? adviceHtml(result, sampled.has(u.id))
+      : reason
+        ? `<p class="verify"><b>Recommended: approve.</b> ${esc(reason)}</p>`
+        : "";
+    return `<section class="unit" data-id="${id}" data-kind="${esc(u.kind)}" data-hash="${esc(u.hash)}" data-org="${esc(u.orgId)}"${reason ? ` data-recommend="approve"` : ""}${section ? ` data-section="${section}"` : ""}>
+<h3>${claim.title}</h3><p class="verify"><b>You are verifying:</b> ${esc(summaryOf(record, corpus, name))}</p>${claim.body}
+${advice}
+<h4>Evidence</h4>${evidence(claim.evidence, claim.needles)}${u.kind === "agreement" ? govCheckHtml(govCheck, u.id) : ""}
+<p>${u.approvable ? '<span class="ok">Evidence rule passes</span>' : '<span class="bad">Fails its evidence rule: it can be rejected, not approved</span>'} · <span class="opened muted">Source not opened yet</span> · <code>${id}</code></p>
+${rows.length ? `<ul class="ev">${items(rows.map((c) => `<a href="${esc(c.url)}">${esc(c.text)}</a>`))}</ul>` : ""}${result ? checkHtml(result) : ""}
+<fieldset><legend class="visually-hidden">Decision for ${id}</legend>
 ${
-  sectionOf(u.id) === "audit"
-    ? `<label><input type="radio" name="d-${esc(u.id)}" value="confirm"> Correct: matches the source</label>
-<label><input type="radio" name="d-${esc(u.id)}" value="wrong"> Wrong</label>`
-    : `<label><input type="radio" name="d-${esc(u.id)}" value="approve"${u.approvable ? "" : " disabled"}> Approve</label>
-<label><input type="radio" name="d-${esc(u.id)}" value="reject"> Reject</label>`
+  section === "audit"
+    ? `${radio(u.id, "confirm", "Correct: matches the source")}
+${radio(u.id, "wrong", "Wrong")}`
+    : `${radio(u.id, "approve", "Approve", approvable ? "" : " disabled")}
+${radio(u.id, "reject", "Reject")}`
 }
-<label><input type="radio" name="d-${esc(u.id)}" value="skip" checked> Decide later</label></fieldset>
-<textarea hidden maxlength="500" aria-label="Reason for rejecting ${esc(u.id)}" placeholder="Why is this claim wrong or unsupported? (required, kept with the record)"></textarea>
-</section>`);
-      }
-    }
-  }
-  const passes = tiers
-    ? tiers.records.filter(
-        (r) => (r.status === "pass" || r.status === "conditional") && !sampled.has(r.id),
-      ).length
-    : 0;
-
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CANDEF review workspace ${esc(options.today)}</title><style>${STYLE}.visually-hidden{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}</style></head><body>
-<header class="top"><h1>CANDEF review workspace, ${esc(options.today)}</h1>
+${radio(u.id, "skip", "Decide later", " checked")}</fieldset>
+<textarea hidden maxlength="500" aria-label="Reason for rejecting ${id}" placeholder="Why is this claim wrong or unsupported? (required, kept with the record)"></textarea>
+</section>`;
+  };
+  const byOrg = (list: ReviewUnit[]) =>
+    orgs.flatMap((orgId) => {
+      const own = list.filter((u) => u.orgId === orgId);
+      if (!own.length) return [];
+      const note = excluded.has(orgId)
+        ? ' <small class="warn">Excluded from the dataset: approving these claims publishes nothing; review last</small>'
+        : "";
+      return [
+        `<h2 data-org="${esc(orgId)}">${esc(name(orgId))} <small class="muted">${own.length} claim(s)</small>${note}</h2>`,
+        ...own.map(unitHtml),
+      ];
+    });
+  const body = check
+    ? CHECK_SECTIONS.flatMap(({ id, title, help }) => {
+        const own = units.filter((u) => sectionOf(u.id) === id);
+        return [
+          `<h2 class="section">${esc(title)} <small class="muted">${own.length}</small></h2><p class="muted">${esc(help)}</p>`,
+          ...byOrg(own),
+        ];
+      })
+    : byOrg(units);
+  const accept = units.filter(recommended).length;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CANDEF review workspace ${esc(today)}</title><style>${STYLE}.visually-hidden{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}</style></head><body>
+<header class="top"><h1>CANDEF review workspace, ${esc(today)}</h1>
 <div class="bar"><label>Organization <select id="f-org"><option value="">All</option>${orgs.map((o) => `<option value="${esc(o)}">${esc(name(o))}</option>`).join("")}</select></label>
 <label>Show <select id="f-state"><option value="">All claims</option><option value="undecided">Undecided</option><option value="approve">Marked approve</option><option value="reject">Marked reject</option></select></label>
 <input id="f-q" type="search" placeholder="Search claims" aria-label="Search claims">
 <span id="progress" class="muted" role="status"></span>
-<button id="export" class="primary" type="button">Export decisions</button>
+${shortlist || check ? `<button id="accept" type="button">${check ? `Accept all ${accept} unflagged recommendations` : `Approve all ${accept} recommended`}</button>` : ""}<button id="export" class="primary" type="button">Export decisions</button>
 <label>Resume from a file <input id="import" type="file" accept="application/json,.json"></label></div></header>
-<main>${tiers ? `<p class="warning"><b>Tiers batch <code>${esc(tiers.batch.slice(0, 12))}</code> (${esc(tiers.rules)}).</b> ${passes} record(s) passed tiers 1 or 2 and are not shown; they are applied with the batch only if every audit record below is confirmed. Export, then run <code>npm run candef -- apply-tiers &lt;tiers-file&gt; --decisions &lt;file&gt;</code> in <b>your own terminal</b>.</p>` : ""}<p class="warning"><b>Nothing here is approved yet.</b> Open each claim's source or capture and check the value at the locator. Export your decisions, then run <code>npm run candef -- apply-decisions &lt;file&gt;</code> in <b>your own terminal</b>. A decision for a record that changes after ${esc(options.today)} is refused at that step. ${units.length} proposed claim(s) across ${orgs.length} organization(s). Workspace <code>${fingerprint.slice(0, 12)}</code>.</p>
+<main>${shortlist ? `<p class="warning"><b>${esc(shortlist.title)}</b> ${units.length} claim(s). Recommendations are the preparer's; nothing is approved until you mark it, export, and apply the file yourself.</p>` : ""}${check ? `<p class="warning"><b>Check of ${esc(check.scope.name)} (batch <code>${esc(check.batch.slice(0, 12))}</code>).</b> ${check.counts.passes} pass, ${check.counts.needs_you} need you, ${check.counts.fix_first} to fix first. Start with the ${check.audit.length} audit cards: an answer counts once you opened the source from its card.</p>` : ""}${check?.answerProblems.length ? `<details class="warning"><summary><b>${check.answerProblems.length} outside answer(s) could not be counted.</b> A disagreement may be among them.</summary><ul>${items(check.answerProblems.map(esc))}</ul></details>` : ""}<p class="warning"><b>Nothing here is approved yet.</b> Open each claim's source or capture and check the value at the locator. Export your decisions, then run <code>npm run candef -- apply-decisions &lt;file&gt;</code> in <b>your own terminal</b>. A decision for a record that changes after ${esc(today)} is refused at that step. ${units.length} proposed claim(s) across ${orgs.length} organization(s). Workspace <code>${fingerprint.slice(0, 12)}</code>.</p>
 ${body.join("\n")}</main>
 <script type="application/json" id="ws-meta">${meta}</script><script>${SCRIPT}</script></body></html>`;
 }

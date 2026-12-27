@@ -724,6 +724,50 @@ describe("supersession history (DATA_SCHEMA §7)", () => {
   });
 });
 
+describe("an approved correction replaces the approved value it corrects", () => {
+  const corrected = (over: Partial<Corpus["assertions"][number]> = {}) => {
+    const c = baseCorpus();
+    const base = c.assertions[0]!;
+    const name = { ...base, predicate: "legal_name" as const, primary: false };
+    c.assertions.push(
+      { ...name, id: "ln_old", value: "Wrong Name Ltd." },
+      { ...name, id: "ln_new", value: "Right Name Inc.", supersedes: "ln_old", ...over },
+    );
+    return c;
+  };
+  const read = (c: Corpus) => {
+    const snap = run(c).snapshot!;
+    return { ln: snap.organizations.find((o) => o.id === "org_co")!.legalName, snap };
+  };
+
+  it("shows the correction as current and the old value as history, not a dispute", () => {
+    const { ln, snap } = read(corrected());
+    expect(ln).toMatchObject({ state: "verified", value: "Right Name Inc." });
+    expect(ln.history?.map((h) => h.value)).toEqual(["Wrong Name Ltd."]);
+    expect(snap.assertions.ln_old?.verification).toBe("superseded");
+    expect(snap.assertions.ln_new?.verification).toBe("verified");
+  });
+  it("keeps the old value current while the correction is only proposed", () => {
+    const { ln } = read(corrected({ verification: "proposed" }));
+    expect(ln).toMatchObject({ state: "verified", value: "Wrong Name Ltd." });
+  });
+  it("ignores a correction that points at another predicate", () => {
+    const { ln } = read(corrected({ predicate: "website", value: "https://example.org" }));
+    expect(ln.value).toBe("Wrong Name Ltd.");
+  });
+  it("keeps a company published when its eligibility text is corrected", () => {
+    const c = baseCorpus();
+    const old = c.assertions.find((a) => a.predicate === "eligibility")!;
+    const value = { ...(old.value as object), rationale: "Corrected fictional rationale." };
+    c.assertions.push({ ...old, id: "el_new", value, supersedes: old.id });
+    expect(run(c).snapshot!.organizations.some((o) => o.id === old.subjectId)).toBe(true);
+  });
+  it("says when a value ended if nothing current replaced it", () => {
+    const { ln } = read(corrected({ value: "Wrong Name Ltd.", validTo: "2025-01-01" }));
+    expect(ln).toMatchObject({ value: "Wrong Name Ltd.", endedOn: "2025-01-01" });
+  });
+});
+
 describe("edge evidence style", () => {
   const roundWith = (sourceIds: string[]): FinancingRound => ({
     id: `fin_${sourceIds.join("_")}`,

@@ -4,160 +4,88 @@
  * No React, no model, no network. The index files live in research-cache/grant-ask/index/ and are
  * built by `npm run grant-ask -- index`. Leads are unverified; nothing here writes under research/.
  */
-import { createReadStream } from "node:fs";
+import { existsSync } from "node:fs";
 import { open, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
+import { SearchQuery, type SearchQueryInput } from "../../../../../src/domain/leads/query";
+import { matchedFields } from "../../../../../src/domain/leads/rank";
+import { rankLeads, type LeadLine } from "../../../../../src/domain/leads/search";
 import type { LeadRow } from "../leadIndex";
-import type { CompanyProfile, ProfileLine } from "../profiles";
+import type { CompanyProfile } from "../profiles";
 import { lineTagIds } from "../tags";
+import { readJsonl } from "../util";
 import { buildCard } from "./card";
-import { rankLeads } from "../../../../../src/domain/leads/search";
-import { docTerms, type DocTerms } from "../../../../../src/domain/leads/rank";
-import {
-  Answer,
-  SearchQuery,
-  type GovSource,
-  type LeadCard,
-  type SearchQueryInput,
-} from "./schema";
+import type { Answer } from "./schema";
 
-export type SearchDoc = LeadRow & { lines: ProfileLine[] };
+/** A company of the index with its stored government rows. */
+export type SearchDoc = LeadRow & { lines: LeadLine[] };
 
-export interface LeadsPaths {
-  indexDir: string;
-  profilesPath: string;
-}
-
-export const defaultPaths = (root = process.cwd()): LeadsPaths => ({
-  indexDir: join(root, "research-cache", "grant-ask", "index"),
-  profilesPath: join(root, "research-cache", "grant-ask", "full", "profiles.jsonl"),
-});
-
-/** The loaded index. Reads search.jsonl once (companies that are not tier "out"). */
+/** The lead index in a working folder. A store without a folder holds only the given companies (tests). */
 export class LeadStore {
-  private loaded: SearchDoc[] | null = null;
-  private byKey = new Map<string, SearchDoc>();
-  private terms = new WeakMap<SearchDoc, DocTerms>();
+  constructor(
+    private readonly root: string | null,
+    private byKey?: Map<string, SearchDoc>,
+  ) {}
 
-  constructor(private readonly paths: LeadsPaths | null = defaultPaths()) {}
-
-  /** A store over given documents (tests, and callers that already hold the data). */
-  static fromDocs(docs: SearchDoc[]): LeadStore {
-    const s = new LeadStore(null);
-    s.setDocs(docs);
-    return s;
+  private path(...parts: string[]) {
+    return join(this.root ?? "", "research-cache", "grant-ask", ...parts);
   }
 
-  private setDocs(docs: SearchDoc[]) {
-    this.loaded = docs;
-    this.byKey = new Map(docs.map((d) => [d.key, d]));
-  }
-
-  async docs(): Promise<SearchDoc[]> {
-    if (this.loaded) return this.loaded;
-    if (!this.paths) return [];
-    let text: string;
-    try {
-      text = await readFile(join(this.paths.indexDir, "search.jsonl"), "utf8");
-    } catch {
+  /** The companies that are not tier "out", by key. Read once. */
+  async docs(): Promise<Map<string, SearchDoc>> {
+    if (this.byKey) return this.byKey;
+    const file = this.path("index", "search.jsonl");
+    if (!existsSync(file))
       throw new Error(
         "lead index not found: run `npm run grant-ask -- index` first (it writes research-cache/grant-ask/index/)",
       );
-    }
-    this.setDocs(
-      text
-        .split("\n")
-        .filter(Boolean)
-        .map((l) => JSON.parse(l) as SearchDoc),
-    );
-    return this.loaded!;
+    return (this.byKey = new Map((await readJsonl<SearchDoc>(file)).map((d) => [d.key, d])));
   }
 
-  termsFor(d: SearchDoc): DocTerms {
-    let t = this.terms.get(d);
-    if (!t) this.terms.set(d, (t = docTerms(d.name, d.otherNames, d.reason, d.lines)));
-    return t;
-  }
-
-  /** One company by key, with its stored government rows. Companies outside the search file are read from leads.jsonl and profiles.jsonl. */
-  async get(key: string): Promise<{ row: LeadRow; lines: ProfileLine[] } | null> {
-    await this.docs();
-    const hit = this.byKey.get(key);
+  /** One company by key. Tier "out" companies are read back from leads.jsonl and profiles.jsonl. */
+  async get(key: string): Promise<{ row: LeadRow; lines: LeadLine[] } | null> {
+    const hit = (await this.docs()).get(key);
     if (hit) return { row: hit, lines: hit.lines };
-    if (!this.paths) return null;
-    const prefix = `{"key":${JSON.stringify(key)},`;
-    const rl = createInterface({
-      input: createReadStream(join(this.paths.indexDir, "leads.jsonl"), { encoding: "utf8" }),
-      crlfDelay: Infinity,
-    });
-    let row: LeadRow | null = null;
-    for await (const l of rl) {
-      if (l.startsWith(prefix)) {
-        row = JSON.parse(l) as LeadRow;
-        rl.close();
-        break;
-      }
-    }
-    if (!row) return null;
-    const fh = await open(this.paths.profilesPath, "r");
+    if (this.root === null) return null;
+    const leads = await readFile(this.path("index", "leads.jsonl"));
+    const start = leads.indexOf(`{"key":${JSON.stringify(key)},`);
+    if (start < 0) return null;
+    const row = JSON.parse(leads.toString("utf8", start, leads.indexOf("\n", start))) as LeadRow;
+    const profiles = await open(this.path("full", "profiles.jsonl"));
     try {
-      const buf = Buffer.alloc(row.profileLength);
-      await fh.read(buf, 0, row.profileLength, row.profileOffset);
-      const p = JSON.parse(buf.toString("utf8")) as CompanyProfile;
+      const { buffer } = await profiles.read({
+        buffer: Buffer.alloc(row.profileLength),
+        position: row.profileOffset,
+      });
+      const p = JSON.parse(buffer.toString("utf8")) as CompanyProfile;
       if (p.key !== key)
         throw new Error("index is out of date: rebuild it with `npm run grant-ask -- index`");
       return { row, lines: p.lines };
     } finally {
-      await fh.close();
+      await profiles.close();
     }
   }
 }
 
-// ---- Filters and ranking: shared with the site (src/domain/leads/search.ts) ----------------------
-
-export {
-  expandProvinces,
-  PROGRAMME_ALIASES,
-  programmeMatches,
-  ruleStrength,
-} from "../../../../../src/domain/leads/search";
-
-export interface SearchResult {
-  /** Companies that matched all filters (and the text), before the limit. */
-  total: number;
-  cards: LeadCard[];
-}
-
-export async function searchLeads(
-  store: LeadStore,
-  input: SearchQueryInput | SearchQuery,
-): Promise<SearchResult> {
+/** The best cards for a query, and how many companies matched it before the limit. */
+export async function searchLeads(store: LeadStore, input: SearchQueryInput) {
   const q = SearchQuery.parse(input);
-  const all = await store.docs();
-  const ranked = rankLeads(all, q, (d) => store.termsFor(d), lineTagIds);
+  const ranked = rankLeads([...(await store.docs()).values()], q, lineTagIds);
   return {
     total: ranked.length,
     cards: ranked
       .slice(0, q.limit)
-      .map(({ d, score, matched }) =>
-        buildCard({ row: d, lines: d.lines, matchedOn: matched.slice(0, 8), score }),
+      .map(({ d, score }) =>
+        buildCard(d, d.lines, matchedFields(q.text ?? "", d).slice(0, 8), score),
       ),
   };
 }
 
 /** One company with every stored government row, and its card. */
 export async function getCompany(store: LeadStore, key: string) {
-  const hit = await store.get(key);
-  if (!hit) return null;
-  return {
-    row: hit.row,
-    lines: hit.lines,
-    card: buildCard({ row: hit.row, lines: hit.lines, matchedOn: [], score: 0 }),
-  };
+  const company = await store.get(key);
+  return company && { ...company, card: buildCard(company.row, company.lines) };
 }
-
-// ---- Citation check ------------------------------------------------------------------------------
 
 /**
  * Checks that every government source in an answer points at a real stored row and repeats that
@@ -166,38 +94,30 @@ export async function getCompany(store: LeadStore, key: string) {
  */
 export async function checkAnswerCitations(store: LeadStore, answer: Answer): Promise<string[]> {
   const problems: string[] = [];
-  const cache = new Map<string, ProfileLine[] | null>();
-  const linesOf = async (key: string) => {
-    if (!cache.has(key)) cache.set(key, (await store.get(key))?.lines ?? null);
-    return cache.get(key)!;
+  const looked = new Map<string, ReturnType<LeadStore["get"]>>();
+  const company = (key: string) => {
+    const known = looked.get(key) ?? store.get(key);
+    looked.set(key, known);
+    return known;
   };
   for (const lead of answer.leads) {
-    if (!(await linesOf(lead.key))) problems.push(`${lead.name}: unknown company key ${lead.key}`);
-    for (const c of lead.claims)
-      for (const s of c.sources) {
-        if (s.kind === "web") continue;
-        const lines = await linesOf(s.key);
-        if (!lines) {
-          problems.push(`${lead.name}: source cites unknown key ${s.key}`);
-          continue;
-        }
-        const l = lines[s.line];
-        if (!l) {
-          problems.push(`${lead.name}: ${s.key} has no line ${s.line}`);
-          continue;
-        }
-        const g = s as GovSource;
-        if (
-          (g.kind === "gov_grant") !== (l.kind === "grant") ||
-          g.date !== l.date ||
-          g.ref !== l.ref ||
-          Math.abs(g.value - l.value) > 0.5 ||
-          g.department !== l.department
-        )
-          problems.push(
-            `${lead.name}: source ${s.key} line ${s.line} does not match the stored row`,
-          );
-      }
+    const report = (problem: string) => problems.push(`${lead.name}: ${problem}`);
+    if (!(await company(lead.key))) report(`unknown company key ${lead.key}`);
+    for (const s of lead.claims.flatMap((c) => c.sources)) {
+      if (s.kind === "web") continue;
+      const doc = await company(s.key);
+      const l = doc?.lines[s.line];
+      if (!doc) report(`source cites unknown key ${s.key}`);
+      else if (!l) report(`${s.key} has no line ${s.line}`);
+      else if (
+        s.kind !== `gov_${l.kind}` ||
+        s.date !== l.date ||
+        s.ref !== l.ref ||
+        Math.abs(s.value - l.value) > 0.5 ||
+        s.department !== l.department
+      )
+        report(`source ${s.key} line ${s.line} does not match the stored row`);
+    }
   }
   return problems;
 }

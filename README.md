@@ -1,49 +1,50 @@
 # CANDEF
 
-A research and market-mapping tool for **Canadian-headquartered companies in defence, security, space and dual-use technology**, built for investors and analysts.
+A map of **Canadian companies in defence, security, space and dual-use technology**, for investors and analysts. It shows who funded them, which federal contracts and grants they hold, and where each fact comes from.
 
 **Live site:** https://sabiqhassan.github.io/candef/
 
+![The 3D map: companies, investors and government bodies, joined only where a record documents the link](docs/map.png)
+
 ## What it does
 
-- **Explorer.** An interactive map of companies with Capital, Government and Industry lenses, a 2D and 3D view, a list view, and company dossiers. Every published fact links to a source.
-- **Leads search.** A search over about 271,000 companies in Canadian federal grants and contracts data, narrowed to the ~8,500 with a defence, security or space link. Results are labelled as **unverified leads from public government data**.
-- **Ask in plain language.** A question box on the Leads page ("Show me first-time grant recipients for drone companies in 2026"). A model turns the question into filters and answers from the search results only. On the live site you paste **your own Anthropic API key**. It is sent only to api.anthropic.com from your browser, kept in memory and cleared on reload.
+- **Explorer.** A 3D or 2D map and a list, seen by capital, government money or industry, with a page for every company. Every published fact links to its source.
+- **Leads.** A search over about 8,100 companies found in 2.6 million federal grant and contract records. These are **unverified leads** and are labelled that way.
+- **Ask in plain language.** A question box on the Leads page. It uses your own Anthropic API key, which goes only from your browser to Anthropic and is gone when you reload.
+- **MCP server.** [`mcp/`](mcp/README.md) lets any MCP-compatible AI app search the same leads.
 
-## How the data is made
+## How I built it
 
-Nothing is published until a person has approved it.
+I'm a commerce student, not a software engineer. I decided what CANDEF covers, what counts as proof and what gets published. AI agents wrote the code: Claude Code did most of it, and Codex built some separate parts and reviewed others. Automated tests run on every change.
 
-1. Research is drafted as proposed records, each with a source and a locator for every claim.
-2. Independent researchers check each company blind, without seeing the drafted record.
-3. A clearance policy compares the checks and sends only exceptions to the owner. The owner approves or rejects in a review queue, and a rejection needs a written reason.
-4. The build publishes approved records only. A company with no approved identity does not appear.
+The full history, the research records and my approvals are in a private repository. This one gets a copy of the code when I publish, which is why it has so few commits.
 
-The research records and review history are kept in a private repository. This repository holds the application, the data pipeline and the tests. The live site includes the approved data.
+## Where AI is trusted, and where it isn't
 
-## Stack
+| AI may                                                  | AI may not                                            |
+| ------------------------------------------------------- | ----------------------------------------------------- |
+| Draft a company's record, with a source for every claim | Approve or publish anything                           |
+| Suggest leads and possible errors                       | Count as a source; the original page has to be opened |
+| Turn a question into search filters                     | Answer from its own memory                            |
 
-React 19, Vite and TypeScript (strict), Three.js for the 3D view, Zod schemas as the source of truth for data shape, Vitest for unit tests and Playwright for end-to-end and accessibility tests.
+A government record is matched to a company by name **and** a second identifier, such as a business number or postal code. What isn't known is shown as undisclosed, not found or not yet researched.
 
-## Run it locally
+## What I got wrong
+
+- **I counted contracts more than once.** The government lists a contract again each time it changes, and the Leads page added up every listing. One company showed $34.1M in defence contracts; the right figure was $12.9M. About 2,700 leads were too high.
+- **I dropped contracts without noticing.** When a contract fitted two entries for the same company, the code skipped it. That hid a company with $11.2M in National Defence contracts.
+- **I took a contract at face value.** One that looked like proof of defence work was for turning old tanks into monuments. The answer was in the comments column.
+- **I overbuilt the checking.** Three overlapping review systems became one, and the code shrank by about 30%.
+
+## Run it
 
 ```
 npm ci
-npm run dev        # the app on the fictional demo dataset
-npm test           # unit tests
-npm run build      # demo build
+npm run dev        # the app, on fictional demo data
+npm test
+npm run build
 ```
 
-The demo dataset is fictional. No company in it is real.
-
-## Layout
-
-```
-src/        the app; src/graph/engine is the Three.js engine (no React); src/domain/schema holds the schemas
-pipeline/   data compiler and publishing gates, research tooling, government-data importers, lead search
-tests/      Playwright end-to-end, performance and scale tests
-bench/      renderer benchmark and synthetic stress tools
-scripts/    research and build scripts
-```
+React, TypeScript, Vite, Three.js and Zod, tested with Vitest and Playwright.
 
 **Corrections and takedowns:** sabiqhassan1234@gmail.com

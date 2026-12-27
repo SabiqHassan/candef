@@ -22,29 +22,30 @@ export interface ClaimRef {
   recordIds: string[];
 }
 
+/** Without exact repeats of a source and locator; the first and the order are kept. */
 export function dedupe(citations: Citation[]): Citation[] {
-  const seen = new Set<string>();
-  return citations.filter((c) => {
-    const k = `${c.sourceId}\u0000${c.locator}`;
-    if (seen.has(k)) return false;
-    seen.add(k);
-    return true;
-  });
+  const unique = new Map<string, Citation>();
+  for (const c of citations) {
+    const key = `${c.sourceId}\u0000${c.locator}`;
+    if (!unique.has(key)) unique.set(key, c);
+  }
+  return [...unique.values()];
 }
+
+const basisOf = (records: { epistemic: string }[]): ClaimBasis =>
+  records.some((r) => r.epistemic === "analyst_interpretation") ? "interpretation" : "sourced";
 
 /** Citations behind a set of assertions, and whether any of them is an analyst interpretation. */
 export function assertionCitations(
   ix: SnapshotIndex,
   assertionIds: string[],
 ): { citations: Citation[]; basis: ClaimBasis } {
-  const list = assertionIds.map((id) => ix.snap.assertions[id]).filter(Boolean);
-  return {
-    citations: dedupe(list.flatMap((a) => a!.evidence)),
-    basis: list.some((a) => a!.epistemic === "analyst_interpretation")
-      ? "interpretation"
-      : "sourced",
-  };
+  const list = assertionIds.map((id) => ix.snap.assertions[id]).filter((a) => !!a);
+  return { citations: dedupe(list.flatMap((a) => a.evidence)), basis: basisOf(list) };
 }
+
+const verifiedRounds = (ix: SnapshotIndex, org: OrgView) =>
+  (ix.roundsByCompany.get(org.id) ?? []).filter((r) => r.verification === "verified");
 
 export function companyClaims(ix: SnapshotIndex, org: OrgView): ClaimRef[] {
   const claims: ClaimRef[] = [];
@@ -52,84 +53,53 @@ export function companyClaims(ix: SnapshotIndex, org: OrgView): ClaimRef[] {
     id: string,
     group: ClaimRef["group"],
     label: string,
-    value: string | null,
-    assertionIds: string[],
+    value: string | null | undefined,
+    recordIds: string[],
   ) => {
-    if (value === null) return;
-    const { citations, basis } = assertionCitations(ix, assertionIds);
-    if (citations.length)
-      claims.push({ id, group, label, value, basis, citations, recordIds: assertionIds });
+    const { citations, basis } = assertionCitations(ix, recordIds);
+    if (value != null && citations.length)
+      claims.push({ id, group, label, value, basis, citations, recordIds });
   };
-  fact("legalName", "Identity", "Legal name", org.legalName.value, org.legalName.assertionIds);
-  const hq = org.hq.value;
-  fact(
-    "hq",
-    "Identity",
-    "Headquarters",
-    hq ? [hq.city, hq.province, hq.country].filter(Boolean).join(", ") : null,
-    org.hq.assertionIds,
-  );
-  fact(
-    "founded",
-    "Identity",
-    "Founded",
-    org.founded.value === null ? null : String(org.founded.value),
-    org.founded.assertionIds,
-  );
-  const seg = org.segment.value;
-  fact(
-    "segment",
-    "Identity",
-    "Classification",
-    seg ? `${seg.sectorLabel}: ${seg.label}` : null,
-    org.segment.assertionIds,
-  );
-  fact(
-    "listing",
-    "Identity",
-    "Listing",
-    org.listing.value ? `${org.listing.value.exchange}: ${org.listing.value.ticker}` : null,
-    org.listing.assertionIds,
-  );
-  if (org.eligibility)
+  const nameOf = (orgId: string, fallback: string) => ix.org.get(orgId)?.name ?? fallback;
+
+  const { legalName, hq, founded, segment, listing, eligibility, ownership } = org;
+  fact("legalName", "Identity", "Legal name", legalName.value, legalName.assertionIds);
+  const place = hq.value && [hq.value.city, hq.value.province, hq.value.country];
+  fact("hq", "Identity", "Headquarters", place?.filter(Boolean).join(", "), hq.assertionIds);
+  fact("founded", "Identity", "Founded", founded.value?.toString(), founded.assertionIds);
+  const sector = segment.value && `${segment.value.sectorLabel}: ${segment.value.label}`;
+  fact("segment", "Identity", "Classification", sector, segment.assertionIds);
+  const ticker = listing.value && `${listing.value.exchange}: ${listing.value.ticker}`;
+  fact("listing", "Identity", "Listing", ticker, listing.assertionIds);
+  if (eligibility) {
+    const { decision, assertionIds } = eligibility;
+    const value = decision === "included" ? "Included" : decision;
+    fact("eligibility", "Identity", "Eligibility", value, assertionIds);
+  }
+  if (ownership.parentId) {
+    const parent = nameOf(ownership.parentId, "Parent organization");
+    fact("ownership", "Ownership", "Parent company", parent, ownership.assertionIds);
+  }
+  for (const { orgId, event, date, direction, assertionIds } of org.lineage ?? [])
     fact(
-      "eligibility",
-      "Identity",
-      "Eligibility",
-      org.eligibility.decision === "included" ? "Included" : org.eligibility.decision,
-      org.eligibility.assertionIds,
-    );
-  if (org.ownership.parentId)
-    fact(
-      "ownership",
+      `lineage:${assertionIds.join(":")}`,
       "Ownership",
-      "Parent company",
-      ix.org.get(org.ownership.parentId)?.name ?? "Parent organization",
-      org.ownership.assertionIds,
+      direction === "predecessor_of" ? "Predecessor of" : "Successor of",
+      `${nameOf(orgId, "Company")} (${event.replaceAll("_", " ")}, ${formatPartialDate(date)})`,
+      assertionIds,
     );
 
-  const rounds = (ix.roundsByCompany.get(org.id) ?? []).filter(
-    (r) => r.verification === "verified",
-  );
-  for (const event of org.lineage ?? [])
-    fact(
-      `lineage:${event.assertionIds.join(":")}`,
-      "Ownership",
-      event.direction === "predecessor_of" ? "Predecessor of" : "Successor of",
-      `${ix.org.get(event.orgId)?.name ?? "Company"} (${event.event.replaceAll("_", " ")}, ${formatPartialDate(event.date)})`,
-      event.assertionIds,
-    );
+  const rounds = verifiedRounds(ix, org);
   for (const r of rounds) {
-    const when = formatPartialDate(r.date);
-    const label = `${r.label ?? "Round"}, ${when}`;
+    const label = `${r.label ?? "Round"}, ${formatPartialDate(r.date)}`;
     if (r.citations.length)
       claims.push({
         id: `${r.id}:round`,
         group: "Financing",
         label,
         value: r.resolved.money ? formatMoney(r.resolved.money) : "Amount not stated",
-        basis: r.epistemic === "analyst_interpretation" ? "interpretation" : "sourced",
-        citations: dedupe([...r.citations, ...r.disclosures.flatMap((d) => d.citations)]),
+        basis: basisOf([r]),
+        citations: dedupe([r, ...r.disclosures].flatMap((x) => x.citations)),
         recordIds: [r.id],
       });
     const investors = r.participants.flatMap((p) => p.citations);
@@ -138,9 +108,7 @@ export function companyClaims(ix: SnapshotIndex, org: OrgView): ClaimRef[] {
         id: `${r.id}:investors`,
         group: "Financing",
         label: `${label}: investors`,
-        value: r.participants
-          .map((p) => ix.org.get(p.investorId)?.name ?? p.reportedName)
-          .join(", "),
+        value: r.participants.map((p) => nameOf(p.investorId, p.reportedName)).join(", "),
         basis: "sourced",
         citations: dedupe(investors),
         recordIds: [r.id],
@@ -153,7 +121,7 @@ export function companyClaims(ix: SnapshotIndex, org: OrgView): ClaimRef[] {
       label: "Disclosed capital (sum across rounds)",
       value: formatTotals(org.financing.totals),
       basis: "derived",
-      citations: dedupe(rounds.flatMap((r) => r.citations)),
+      citations: financingCitations(ix, org).total,
       recordIds: [],
     });
 
@@ -163,7 +131,7 @@ export function companyClaims(ix: SnapshotIndex, org: OrgView): ClaimRef[] {
       group: "Government",
       label: g.title,
       value: g.currentValue ? formatMoney(g.currentValue) : "Value not stated",
-      basis: g.epistemic === "analyst_interpretation" ? "interpretation" : "sourced",
+      basis: basisOf([g]),
       citations: g.citations,
       recordIds: [g.id],
     });
@@ -173,22 +141,24 @@ export function companyClaims(ix: SnapshotIndex, org: OrgView): ClaimRef[] {
         `${g.id}:jurisdiction`,
         "Government",
         "Government counterparty country",
-        counterparty.hq.value?.country ?? null,
+        counterparty.hq.value?.country,
         counterparty.hq.assertionIds,
       );
   }
-  for (const q of ix.snap.acquisitions.filter(
-    (x) => x.targetId === org.id || x.acquirerId === org.id,
-  ))
+  for (const q of ix.snap.acquisitions) {
+    if (q.targetId !== org.id && q.acquirerId !== org.id) continue;
+    const isTarget = q.targetId === org.id;
+    const other = nameOf(isTarget ? q.acquirerId : q.targetId, "Organization");
     claims.push({
       id: q.id,
       group: "Ownership",
-      label: q.targetId === org.id ? "Acquired by" : "Acquired",
-      value: `${ix.org.get(q.targetId === org.id ? q.acquirerId : q.targetId)?.name ?? "Organization"}, completed ${formatPartialDate(q.completedOn)}`,
+      label: isTarget ? "Acquired by" : "Acquired",
+      value: `${other}, completed ${formatPartialDate(q.completedOn)}`,
       basis: "sourced",
       citations: q.citations,
       recordIds: [q.id],
     });
+  }
   return claims;
 }
 
@@ -197,15 +167,10 @@ export function financingCitations(
   ix: SnapshotIndex,
   org: OrgView,
 ): { total: Citation[]; latest: Citation[] } {
-  const rounds = (ix.roundsByCompany.get(org.id) ?? []).filter(
-    (r) => r.verification === "verified",
-  );
-  const dated = rounds
-    .filter((r) => r.date)
-    .sort((a, b) => (b.date ?? "").localeCompare(a.date ?? ""));
-  const latest = dated[0] ?? rounds[0];
+  // Newest first, undated last (`indexSnapshot`).
+  const rounds = verifiedRounds(ix, org);
   return {
     total: dedupe(rounds.flatMap((r) => r.citations)),
-    latest: latest ? dedupe(latest.citations) : [],
+    latest: dedupe(rounds[0]?.citations ?? []),
   };
 }

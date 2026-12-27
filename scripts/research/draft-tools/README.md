@@ -15,6 +15,8 @@ Small scripts used to draft the 100-company program. Run them **from the reposit
 
 Spec shape (see `gen.py`): `slug, card, note, name, legal, corp|bn, hq{city,prov,postal,comment,src,registry}, class, class_src, elig{rationale,boundary,contracts[[ref,procurement_id]],grants[[ref,amendment]],src,decision,weapons}, more[extra facts], extra_regs, rounds_yaml, ledger`.
 
+Leave out `class` and `class_src` when no approved sector fits (munitions makers).
+
 Set `CANDEF_AUTHOR` (for example `agent:claude-code/claude-opus-5-5`) and `CANDEF_DATE` (`YYYY-MM-DD`) before `gen.py` and `addsrc.sh`; without them they write the batch 5 to 9 defaults (Sonnet, 2026-10-21).
 
-Then: `npx prettier --write research`, `npx tsx pipeline/cli/candef.ts validate`, write `docs/verification/batchN/cards.json` and `independence.json`, `npx tsx scripts/research/blind-verification.ts package --cohort batchN` (grouped prompts by default), `npx tsx scripts/research/clearance.ts --cohort batchN` as a preview.
+Then: `npx prettier --write research`, `npx tsx pipeline/cli/candef.ts validate`, write `docs/verification/batchN/cards.json` (one entry per company with its `orgSlugs`), and `npm run candef -- check --cohort batchN` for a first look (`docs/VERIFICATION.md`).

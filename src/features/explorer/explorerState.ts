@@ -2,15 +2,12 @@
  * Explorer state lives in the URL (shareable views, back/forward work). Only transient UI state
  * (hover, zoom band, chooser) stays in React.
  */
-import { useCallback, useMemo } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { useSearchParams } from "react-router";
 import type { CompanyFilters, MarketFilter } from "../../domain";
 import type { TimeMode } from "../../domain/time";
 
-export type Lens = "capital" | "contracts" | "industry";
-/** Network dimensions: the same network as the 3D constellation or as a flat 2D map. */
-export type Mode = "3d" | "2d";
-export const LENSES: { id: Lens; label: string; summary: string }[] = [
+export const LENSES = [
   {
     id: "capital",
     label: "Capital",
@@ -26,7 +23,10 @@ export const LENSES: { id: Lens; label: string; summary: string }[] = [
     label: "Industry",
     summary: "Companies grouped by technology classification; no relationship lines",
   },
-];
+] as const;
+export type Lens = (typeof LENSES)[number]["id"];
+/** Network dimensions: the same network as the 3D constellation or as a flat 2D map. */
+export type Mode = "3d" | "2d";
 
 export interface ExplorerState extends CompanyFilters {
   lens: Lens;
@@ -34,8 +34,6 @@ export interface ExplorerState extends CompanyFilters {
   view: "graph" | "list";
   /** 3D or 2D as named in the URL; null when it names none (desktop 3D, phones 2D). */
   mode: Mode | null;
-  /** True when the URL names a view; otherwise narrow screens default to the list. */
-  viewExplicit: boolean;
   grants: boolean;
   directory: boolean;
   /** Time view: the selected year, or null for all years (docs/TIME_VIEW.md). */
@@ -45,66 +43,75 @@ export interface ExplorerState extends CompanyFilters {
   rel: string[];
 }
 
-function parseYear(raw: string | null): number | null {
-  if (!raw || !/^\d{4}$/.test(raw)) return null;
-  const y = Number(raw);
-  return y >= 1900 && y <= 2100 ? y : null;
+/** The value if it is one the setting knows. */
+const known = <const T extends string>(value: string | null, values: readonly T[]) =>
+  values.find((v) => v === value);
+
+function parseState(params: URLSearchParams): ExplorerState {
+  const asof = params.get("asof") ?? "";
+  return {
+    lens: LENSES.find((l) => l.id === params.get("lens"))?.id ?? "capital",
+    q: params.get("q") ?? "",
+    sector: params.get("sector") ?? "",
+    province: params.get("province") ?? "",
+    stage: params.get("stage") ?? "",
+    market: (params.get("market") ?? "") as MarketFilter,
+    sel: params.get("sel"),
+    view: known(params.get("view"), ["list"]) ?? "graph",
+    mode: known(params.get("mode"), ["2d", "3d"]) ?? null,
+    grants: params.get("grants") !== "0",
+    directory: params.get("dir") !== "0",
+    asof: /^(19\d\d|20\d\d|2100)$/.test(asof) ? Number(asof) : null,
+    tmode: known(params.get("tmode"), ["active"]) ?? "began",
+    rel: [...new Set(params.get("rel")?.split(","))].filter(Boolean),
+  };
 }
 
-const LENS_IDS = new Set<string>(LENSES.map((l) => l.id));
+/** The explorer's last address in this visit, so a dossier can lead back to the same view. */
+let lastSearch = "";
+export function explorerReturn(orgId: string): string {
+  const params = new URLSearchParams(lastSearch);
+  params.set("sel", orgId);
+  params.delete("rel");
+  return `/?${params}`;
+}
+
+/** What the address leaves out, because the page does the same without it. */
+const DEFAULTS: Record<string, string> = {
+  lens: "capital",
+  grants: "true",
+  directory: "true",
+  tmode: "began",
+};
 
 export function useExplorerState() {
   const [params, setParams] = useSearchParams();
-  const state: ExplorerState = useMemo(
-    () => ({
-      lens: (LENS_IDS.has(params.get("lens") ?? "") ? params.get("lens") : "capital") as Lens,
-      q: params.get("q") ?? "",
-      sector: params.get("sector") ?? "",
-      province: params.get("province") ?? "",
-      stage: params.get("stage") ?? "",
-      market: (params.get("market") ?? "") as MarketFilter,
-      sel: params.get("sel"),
-      view: params.get("view") === "list" ? "list" : "graph",
-      viewExplicit: params.has("view"),
-      mode: params.get("mode") === "2d" ? "2d" : params.get("mode") === "3d" ? "3d" : null,
-      grants: params.get("grants") !== "0",
-      directory: params.get("dir") !== "0",
-      asof: parseYear(params.get("asof")),
-      tmode: params.get("tmode") === "active" ? "active" : "began",
-      rel: (params.get("rel") ?? "").split(",").filter(Boolean).slice(0, 12),
-    }),
-    [params],
-  );
+  useEffect(() => {
+    lastSearch = params.toString();
+  }, [params]);
+  // The router hands out a new setter on every address change. Holding the latest one in a ref
+  // keeps `update` itself stable, so memoised list rows are not re-rendered on every click.
+  const setLatest = useRef(setParams);
+  useLayoutEffect(() => {
+    setLatest.current = setParams;
+  });
+  const state = useMemo(() => parseState(params), [params]);
 
-  const update = useCallback(
-    (patch: Partial<ExplorerState>, replace = true) => {
-      setParams(
-        () => {
-          // Build from the live URL, not the router's `prev`: `prev` is the params of the render
-          // that created this callback, so a delayed update (the search box's 160 ms debounce)
-          // would otherwise overwrite a selection made in the meantime.
-          const next = new URLSearchParams(window.location.search);
-          const set = (k: string, v: string | null, dflt = "") =>
-            v === null || v === dflt ? next.delete(k) : next.set(k, v);
-          for (const [key, value] of Object.entries(patch)) {
-            if (key === "grants") set("grants", value ? "1" : "0", "1");
-            else if (key === "directory") set("dir", value ? "1" : "0", "1");
-            else if (key === "lens") set("lens", value as string, "capital");
-            else if (key === "view") set("view", value as string);
-            else if (key === "viewExplicit") continue;
-            else if (key === "mode") set("mode", value as string | null);
-            else if (key === "asof") set("asof", value === null ? null : String(value));
-            else if (key === "tmode") set("tmode", value as string, "began");
-            else if (key === "rel") set("rel", (value as string[]).join(",") || null);
-            else set(key, (value as string | null) ?? null);
-          }
-          return next;
-        },
-        { replace },
-      );
-    },
-    [setParams],
-  );
+  const update = useCallback((patch: Partial<ExplorerState>, replace = true) => {
+    // Build from the live URL, not the router's: the router's is the one of the render that created
+    // this callback, so a delayed update (the search box's 160 ms debounce) would otherwise
+    // overwrite a selection made in the meantime.
+    const now = new URLSearchParams(window.location.search);
+    const next = new URLSearchParams(now);
+    for (const [key, value] of Object.entries(patch)) {
+      const text = String(value ?? "");
+      const name = key === "directory" ? "dir" : key;
+      if (text === (DEFAULTS[key] ?? "")) next.delete(name);
+      else next.set(name, value === false ? "0" : text);
+    }
+    // Choosing what is already chosen (a double click) is not a step for the back button.
+    if (next.toString() !== now.toString()) setLatest.current(next, { replace });
+  }, []);
 
   return { state, update };
 }

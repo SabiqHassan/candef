@@ -153,6 +153,7 @@ test("WEBGL_lose_context stops frames and restores GPU resources", async ({ page
   });
   test.skip(!supported, "WEBGL_lose_context unavailable");
   await page.waitForFunction(() => window.__bench.events.some((e) => e.type === "contextLost"));
+  await expect(page.locator(".explorer-label:visible")).toHaveCount(0);
   const before = await page.evaluate(() => window.__bench.scene.getStats().framesRendered);
   await page.evaluate(() => window.__bench.scene.setHighlight(0, new Uint32Array([1])));
   await page.waitForTimeout(100);

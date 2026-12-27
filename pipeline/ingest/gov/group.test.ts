@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
 import { Agreement } from "../../../src/domain/schema/corpus";
 import { parseCsvText } from "./csv";
-import { groupContracts, groupGrants } from "./group";
+import { foreignCurrency, groupContracts, groupGrants, rowWarnings } from "./group";
 import { buildIndex, matchRecipient } from "./match";
 import type { IndexEntity } from "./match";
 import { toContractRow, toGrantRow } from "./tbs";
@@ -108,22 +108,22 @@ describe("agreement grouping", () => {
     expect(unmapped.agreements).toEqual([]);
     expect(unmapped.unmappedDepartments).toEqual({ "fictional-testing": 3 });
     const raw = (await fixture("grants"))[0]!;
+    const foreign = toGrantRow({
+      ...raw,
+      foreign_currency_type: "USD",
+      foreign_currency_value: "333.33",
+    });
     const result = groupGrants(
       [
         { row: toGrantRow({ ...raw, agreement_type: "O" }), match: confirmed },
-        {
-          row: toGrantRow({
-            ...raw,
-            foreign_currency_type: "USD",
-            foreign_currency_value: "333.33",
-          }),
-          match: confirmed,
-        },
+        { row: foreign, match: confirmed },
       ],
       options,
     );
-    expect(result.skippedOtherGrants).toBe(1);
-    expect(result.foreignCurrencyRows).toHaveLength(1);
+    expect(foreignCurrency(toGrantRow(raw))).toEqual([]);
+    expect(foreignCurrency(foreign)).toHaveLength(1);
+    expect(result.agreements).toHaveLength(1);
+    expect(result.agreements[0]!.disclosureRows).toHaveLength(1);
     expect(result.agreements[0]!.disclosureRows[0]!.totalValue).toBe("222.22");
   });
   it("keeps earlier O rows as history of an agreement re-typed as a contribution, skips other O rows", async () => {
@@ -152,13 +152,10 @@ describe("agreement grouping", () => {
       "amendment",
       "amendment",
     ]);
-    expect(history.skippedOtherGrants).toBe(0);
     const onlyOther = groupGrants([mk(0, "O", "x"), mk(1, "O", "x")], options);
     expect(onlyOther.agreements).toEqual([]);
-    expect(onlyOther.skippedOtherGrants).toBe(2);
     const later = groupGrants([mk(0, "C", "x"), mk(1, "O", "x")], options);
     expect(later.agreements[0]!.disclosureRows).toHaveLength(1);
-    expect(later.skippedOtherGrants).toBe(1);
   });
   it("produces no records from ambiguous, no-match or consortium rows", async () => {
     const raw = (await fixture("contracts"))[0]!;
@@ -201,23 +198,17 @@ describe("agreement grouping", () => {
     });
     // Integrator fix: a missing amount is null (not stated), never an empty string read as zero.
     expect(result.agreements[0]!.disclosureRows[0]!.totalValue).toBeNull();
-    expect(result.warnings.length).toBeGreaterThan(0);
-    const bad = groupContracts(
-      [
-        {
-          row: toContractRow({
-            ...raw,
-            instrument_type: "A",
-            amendment_value: "",
-            contract_value: "-1.23",
-          }),
-          match: confirmed,
-        },
-      ],
-      options,
+    expect(rowWarnings(row).length).toBeGreaterThan(0);
+    const bad = rowWarnings(
+      toContractRow({
+        ...raw,
+        instrument_type: "A",
+        amendment_value: "",
+        contract_value: "-1.23",
+      }),
     );
-    expect(bad.warnings.some((w) => w.reason.includes("negative"))).toBe(true);
-    expect(bad.warnings.some((w) => w.reason.includes("amendment_value"))).toBe(true);
+    expect(bad.some((w) => w.reason.includes("negative"))).toBe(true);
+    expect(bad.some((w) => w.reason.includes("amendment_value"))).toBe(true);
   });
   it("does not silently attribute a shared agreement key to the first of two confirmed recipients", async () => {
     const raw = (await fixture("contracts"))[0]!;

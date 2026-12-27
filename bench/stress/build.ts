@@ -30,7 +30,7 @@ const t0 = performance.now();
 const { corpus, manifest } = generateStressCorpus({ companies, seed });
 const t1 = performance.now();
 const heapBefore = process.memoryUsage().heapUsed;
-const result = compile(corpus, { today: "2026-10-13", thresholdCad: 100_000 });
+const result = compile(corpus, { today: "2026-10-13" });
 const t2 = performance.now();
 if (!result.ok || !result.snapshot) {
   for (const f of result.failures) console.error(`GATE FAILED [${f.gate}] ${f.message}`);

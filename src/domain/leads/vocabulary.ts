@@ -1,34 +1,9 @@
 /**
- * Vocabulary shared by the lead index (pipeline) and the lead search page (site): topic tag IDs and
- * their labels, and the synonym groups the search expands a typed word with. Pure data, no imports,
- * so both sides can use it. The keyword lists that attach tags to companies stay in the pipeline
- * (`pipeline/ingest/gov/ask/tags.ts`); a test keeps the labels in step.
+ * Vocabulary shared by the lead index (pipeline) and the lead search page (site): topic tags with
+ * their labels, and the synonym groups the search expands a typed word with. The keyword lists that
+ * attach tags to companies stay in the pipeline (`pipeline/ingest/gov/ask/tags.ts`).
  */
-export const TAG_IDS = [
-  "uas_drones",
-  "space",
-  "cyber",
-  "robotics_autonomy",
-  "aerospace_aviation",
-  "maritime_naval",
-  "land_vehicles",
-  "weapons_munitions",
-  "sensors_optics_radar",
-  "comms_electronics",
-  "ai_software",
-  "simulation_training",
-  "cbrn_medical",
-  "energy_power",
-  "materials_manufacturing",
-  "security_services",
-  "construction_facilities",
-  "logistics_supply",
-  "food_hospitality",
-  "professional_services",
-] as const;
-export type TagId = (typeof TAG_IDS)[number];
-
-export const TAG_LABELS: Record<TagId, string> = {
+export const TAG_LABELS = {
   uas_drones: "Drones and uncrewed systems",
   space: "Space",
   cyber: "Cybersecurity",
@@ -50,6 +25,8 @@ export const TAG_LABELS: Record<TagId, string> = {
   food_hospitality: "Food and hospitality",
   professional_services: "Professional services",
 };
+export type TagId = keyof typeof TAG_LABELS;
+export const TAG_IDS = Object.keys(TAG_LABELS) as TagId[];
 
 /**
  * Synonym groups for search: a query word that belongs to a group also matches the group's other

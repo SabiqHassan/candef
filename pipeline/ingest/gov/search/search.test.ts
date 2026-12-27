@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   fold,
+  foldInput,
   matchText,
   planQuery,
   searchGrants,
@@ -11,7 +12,7 @@ import {
   type MatchInput,
   type QuerySpec,
 } from "./search";
-import { ApiJudge, ManualJudge, checkJudgement, JUDGED } from "./judge";
+import { checkJudgement, JUDGED } from "./judge";
 import { assertSearchOutputDir, runGrantSearch } from "./cli";
 
 const HEADER =
@@ -118,7 +119,7 @@ const ROWS: Row[] = [
 ];
 
 describe("grant search: query planning and matching", () => {
-  const t = (titleEn: string, rest: Partial<MatchInput> = {}): MatchInput => ({ titleEn, ...rest });
+  const t = (titleEn: string, rest: Partial<MatchInput> = {}) => foldInput({ titleEn, ...rest });
   it("expands a plain query into the synonym topic and matches whole words", () => {
     const plan = planQuery({ id: "drones", query: "first-time grants to drone companies" });
     expect(plan.topics).toEqual(["drones"]);
@@ -301,17 +302,13 @@ describe("grant search: judging and output", () => {
   afterEach(async () => {
     for (const r of roots.splice(0)) await rm(r, { recursive: true, force: true });
   });
-  it("checks one-sentence judgements and refuses the API judge without a key", async () => {
+  it("checks one-sentence judgements", () => {
     expect(checkJudgement({ match: "yes", reason: "Builds drones." })).toEqual({
       match: "yes",
       reason: "Builds drones.",
     });
     expect(() => checkJudgement({ match: "maybe", reason: "x" })).toThrow();
     expect(() => checkJudgement({ match: "no", reason: "two\nlines" })).toThrow();
-    await expect(new ApiJudge({}).judge()).rejects.toThrow(/No API key/);
-    await expect(new ApiJudge({ CANDEF_JUDGE_API_KEY: "fictional" }).judge()).rejects.toThrow(
-      /stub/,
-    );
   });
   it("refuses output outside research-cache/grant-search/", async () => {
     const root = await mkdtemp(join(tmpdir(), "candef-grant-search-"));
@@ -375,6 +372,6 @@ describe("grant search: judging and output", () => {
     const results = JSON.parse(await readFile(join(dir, "results.json"), "utf8"));
     expect(results.precision).toBeCloseTo(2 / 3);
     expect(await readFile(join(dir, "results.md"), "utf8")).toContain("Fictional reason.");
-    expect(new ManualJudge(dir).name).toBe("manual");
+    expect(results.judge).toBe("manual");
   });
 });

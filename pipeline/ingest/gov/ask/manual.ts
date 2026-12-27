@@ -4,22 +4,20 @@
  * are imported back and combined with the safety net. Numbers restart at 1 in every chunk and a
  * manifest maps them to companies, so a judge sees nothing but the profile text.
  */
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { CompanyProfile } from "./profiles";
-import {
-  finalise,
-  formatProfile,
-  parseVerdictLines,
-  TRIAGE_INSTRUCTIONS,
-  type TriageRecord,
-} from "./triage";
-import type { KnownCompanies } from "./signals";
+import type { KnownNumbers } from "./signals";
+import { finalise, formatProfile, parseVerdictLines, TRIAGE_INSTRUCTIONS } from "./triage";
 
-export interface Manifest {
+interface Manifest {
   chunkSize: number;
   chunks: { file: string; verdictFile: string; keys: string[] }[];
 }
+
+export const readManifest = async (dir: string) =>
+  JSON.parse(await readFile(join(dir, "manifest.json"), "utf8")) as Manifest;
 
 export async function exportChunks(
   profiles: CompanyProfile[],
@@ -27,11 +25,11 @@ export async function exportChunks(
   chunkSize: number,
 ): Promise<Manifest> {
   await mkdir(dir, { recursive: true });
-  const manifest: Manifest = { chunkSize, chunks: [] };
   await writeFile(join(dir, "INSTRUCTIONS.md"), `${TRIAGE_INSTRUCTIONS}\n`);
-  for (let i = 0, c = 1; i < profiles.length; i += chunkSize, c++) {
+  const manifest: Manifest = { chunkSize, chunks: [] };
+  for (let i = 0; i < profiles.length; i += chunkSize) {
     const part = profiles.slice(i, i + chunkSize);
-    const id = String(c).padStart(3, "0");
+    const id = String(manifest.chunks.length + 1).padStart(3, "0");
     const file = `chunk-${id}.txt`;
     await writeFile(join(dir, file), part.map((p, j) => formatProfile(p, j + 1)).join("\n\n"));
     manifest.chunks.push({ file, verdictFile: `verdicts-${id}.txt`, keys: part.map((p) => p.key) });
@@ -40,61 +38,47 @@ export async function exportChunks(
   return manifest;
 }
 
+/** A chunk's verdict file, or null when it has not been judged. */
+const readVerdicts = async (dir: string, file: string) =>
+  existsSync(join(dir, file)) ? readFile(join(dir, file), "utf8") : null;
+
 /** Reads every verdict file named in the manifest; a missing company becomes "unsure". */
 export async function importVerdicts(
   dir: string,
   profiles: CompanyProfile[],
-  known?: KnownCompanies,
-): Promise<{ records: TriageRecord[]; missing: number }> {
-  const manifest = JSON.parse(await readFile(join(dir, "manifest.json"), "utf8")) as Manifest;
+  known?: KnownNumbers,
+) {
   const byKey = new Map(profiles.map((p) => [p.key, p]));
-  const files = new Set(await readdir(dir));
-  const records: TriageRecord[] = [];
+  const records = [];
   let missing = 0;
-  for (const chunk of manifest.chunks) {
-    const answers = new Map<number, ReturnType<typeof parseVerdictLines>[number]>();
-    if (files.has(chunk.verdictFile)) {
-      for (const l of parseVerdictLines(await readFile(join(dir, chunk.verdictFile), "utf8")))
-        answers.set(l.n, l);
-    }
-    chunk.keys.forEach((key, j) => {
+  for (const chunk of (await readManifest(dir)).chunks) {
+    const verdicts = parseVerdictLines((await readVerdicts(dir, chunk.verdictFile)) ?? "");
+    const answers = new Map(verdicts.map((l) => [l.n, l]));
+    for (const [j, key] of chunk.keys.entries()) {
       const p = byKey.get(key);
       if (!p) throw new Error(`profile ${key} is in the manifest but not in the profiles file`);
-      const a = answers.get(j + 1);
-      if (!a) missing++;
-      records.push(
-        finalise(p, a?.verdict ?? "unsure", a?.reason ?? "no answer from judge", "manual", known),
-      );
-    });
+      const answer = answers.get(j + 1);
+      if (!answer) missing++;
+      records.push(finalise(p, answer, "manual", known));
+    }
   }
   return { records, missing };
 }
 
 /**
  * Which chunks still need a verdict file. A chunk is complete when its verdict file has one line per
- * company; a shorter file is "incomplete" and the judge should redo that chunk.
+ * company; a shorter file is "partial" and the judge should redo that chunk.
  */
-export async function chunkStatus(
-  dir: string,
-): Promise<{ total: number; done: number; pending: string[]; partial: string[] }> {
-  const manifest = JSON.parse(await readFile(join(dir, "manifest.json"), "utf8")) as Manifest;
-  const files = new Set(await readdir(dir));
+export async function chunkStatus(dir: string) {
+  const { chunks } = await readManifest(dir);
   const pending: string[] = [];
   const partial: string[] = [];
-  let done = 0;
-  for (const c of manifest.chunks) {
-    if (!files.has(c.verdictFile)) {
-      pending.push(c.file);
-      continue;
-    }
-    const lines = (await readFile(join(dir, c.verdictFile), "utf8"))
-      .split(String.fromCharCode(10))
-      .filter((l) => l.trim());
-    if (lines.length >= c.keys.length) done++;
-    else {
-      partial.push(c.verdictFile);
-      pending.push(c.file);
-    }
+  for (const c of chunks) {
+    const verdicts = await readVerdicts(dir, c.verdictFile);
+    const lines = verdicts?.split("\n").filter((l) => l.trim()) ?? [];
+    if (verdicts !== null && lines.length >= c.keys.length) continue;
+    pending.push(c.file);
+    if (verdicts !== null) partial.push(c.verdictFile);
   }
-  return { total: manifest.chunks.length, done, pending, partial };
+  return { total: chunks.length, done: chunks.length - pending.length, pending, partial };
 }

@@ -7,17 +7,15 @@
  */
 import { mkdirSync, writeFileSync, appendFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { arg, checkOptions } from "./arg";
 import { compile } from "./compile/compile";
-import { publishSnapshot, readPreviousPositions } from "./publish";
+import { publishSnapshot, readPreviousPositions, refuseBuild } from "./publish";
 import { loadResearchCorpusUncached } from "./research/load";
-import { researchBuildGates } from "./research/gates";
-import { proposedRecordCount } from "./research/counts";
-import { readTakedowns, takedownFailures } from "./research/takedown";
+import { researchGates } from "./research/gates";
+import { proposedRecordCount } from "./research/records";
 
-const arg = (name: string) => {
-  const i = process.argv.indexOf(name);
-  return i > 0 ? process.argv[i + 1] : undefined;
-};
+// "--audience=share", or a forgotten value, used to build the private edition without a word.
+checkOptions("--dir", "--out", "--audience");
 const researchDir = resolve(arg("--dir") ?? "research");
 const outDir = resolve(arg("--out") ?? join("public", "data", "research"));
 // D-21 section 8: "share" omits claims whose sources do not allow sharing outside the licence.
@@ -35,17 +33,11 @@ if (!loaded.corpus) {
   console.error(`research corpus invalid: ${loaded.issues.length} problem(s)`);
   process.exit(1);
 }
-const gateFailures = [
-  ...researchBuildGates(loaded.corpus),
-  ...takedownFailures(loaded.corpus, readTakedowns(researchDir)),
-];
-for (const f of gateFailures)
-  console.error(`GATE FAILED [${f.gate}] ${f.message}: ${f.ids.slice(0, 8).join(", ")}`);
-if (gateFailures.length) process.exit(1);
+const gateFailures = researchGates(loaded.corpus, researchDir);
+if (gateFailures.length) refuseBuild(gateFailures);
 
 const result = compile(loaded.corpus, {
   today,
-  thresholdCad: 100_000,
   previousPositions: readPreviousPositions(outDir),
   audience,
 });
@@ -53,11 +45,7 @@ const compileMs = Math.round(performance.now() - started);
 for (const w of result.warnings) console.warn(`warning: ${w}`);
 for (const q of result.quality)
   console.warn(`quality [${q.check}] ${q.message}: ${q.ids.slice(0, 6).join(", ")}`);
-if (!result.ok || !result.snapshot) {
-  for (const f of result.failures)
-    console.error(`GATE FAILED [${f.gate}] ${f.message}: ${f.ids.slice(0, 8).join(", ")}`);
-  process.exit(1);
-}
+if (!result.ok || !result.snapshot) refuseBuild(result.failures);
 
 const snap = result.snapshot;
 const published = publishSnapshot(outDir, snap);

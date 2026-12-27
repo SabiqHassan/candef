@@ -1,8 +1,6 @@
 /**
  * Review binding (DATA_SCHEMA §3, P-19): an approval is a hash over the canonical content of the
  * record it approves. The compiler recomputes the hash; any edit after review invalidates it.
- *
- * `canonicalContent` is the single definition of "what was approved" for each record type.
  */
 import { createHash } from "node:crypto";
 import type {
@@ -20,112 +18,78 @@ import type {
 export function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== "object") return JSON.stringify(value ?? null);
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-  const entries = Object.entries(value as Record<string, unknown>)
-    .filter(([, v]) => v !== undefined)
-    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
+  const object = value as Record<string, unknown>;
+  const fields = Object.keys(object)
+    .sort()
+    .filter((k) => object[k] !== undefined)
+    .map((k) => `${JSON.stringify(k)}:${canonicalJson(object[k])}`);
+  return `{${fields.join(",")}}`;
 }
 
 export function sha256(text: string): string {
   return createHash("sha256").update(text).digest("hex");
 }
 
-export type ReviewedKind =
-  "assertion" | "round" | "disclosure" | "participation" | "agreement" | "acquisition";
+/** What an approval covers, per record type. Changing a list voids every approval of that type. */
+const REVIEWED_FIELDS = {
+  assertion: ["subjectId", "predicate", "value", "primary", "validFrom", "validTo"],
+  round: [
+    "companyId",
+    "eventState",
+    "roundLabelAsStated",
+    "stage",
+    "instrument",
+    "proceeds",
+    "participantsCompleteness",
+  ],
+  disclosure: ["date", "kind", "amount", "amountBasis", "amountNature"],
+  participation: ["reportedName", "investorId", "vehicleId", "role"],
+  agreement: [
+    "family",
+    "type",
+    "sourceClassification",
+    "title",
+    "parties",
+    "disclosureRows",
+    "valueStatements",
+    "allocations",
+    "repayability",
+  ],
+  acquisition: ["targetId", "acquirerId", "history", "consideration", "reportedConsideration"],
+} satisfies {
+  assertion: (keyof Assertion)[];
+  round: (keyof FinancingRound)[];
+  disclosure: (keyof Disclosure)[];
+  participation: (keyof Participation)[];
+  agreement: (keyof Agreement)[];
+  acquisition: (keyof Acquisition)[];
+};
+export type ReviewedKind = keyof typeof REVIEWED_FIELDS;
 
-export function canonicalContent(
-  kind: ReviewedKind,
-  record: Provenance & Record<string, unknown>,
-): unknown {
-  const ev = record.evidence;
-  const epistemic = record.epistemic;
-  switch (kind) {
-    case "assertion": {
-      const a = record as unknown as Assertion;
-      return {
-        kind,
-        epistemic,
-        subjectId: a.subjectId,
-        predicate: a.predicate,
-        value: a.value,
-        primary: a.primary,
-        validFrom: a.validFrom,
-        validTo: a.validTo,
-        ev,
-      };
-    }
-    case "round": {
-      const r = record as unknown as FinancingRound;
-      return {
-        kind,
-        epistemic,
-        companyId: r.companyId,
-        eventState: r.eventState,
-        label: r.roundLabelAsStated,
-        stage: r.stage,
-        instrument: r.instrument,
-        proceeds: r.proceeds,
-        completeness: r.participantsCompleteness,
-        ev,
-      };
-    }
-    case "disclosure": {
-      const d = record as unknown as Disclosure;
-      return {
-        kind,
-        epistemic,
-        date: d.date,
-        dkind: d.kind,
-        amount: d.amount,
-        basis: d.amountBasis,
-        nature: d.amountNature,
-        ev,
-      };
-    }
-    case "participation": {
-      const p = record as unknown as Participation;
-      return {
-        kind,
-        epistemic,
-        reportedName: p.reportedName,
-        investorId: p.investorId,
-        vehicleId: p.vehicleId,
-        role: p.role,
-        ev,
-      };
-    }
-    case "agreement": {
-      const g = record as unknown as Agreement;
-      return {
-        kind,
-        epistemic,
-        family: g.family,
-        type: g.type,
-        // Only when present, so the hash of every record without one is unchanged.
-        ...(g.sourceClassification ? { sourceClassification: g.sourceClassification } : {}),
-        title: g.title,
-        parties: g.parties,
-        rows: g.disclosureRows,
-        statements: g.valueStatements,
-        allocations: g.allocations,
-        repayability: g.repayability,
-        ev,
-      };
-    }
-    case "acquisition": {
-      const q = record as unknown as Acquisition;
-      return {
-        kind,
-        epistemic,
-        targetId: q.targetId,
-        acquirerId: q.acquirerId,
-        history: q.history,
-        consideration: q.consideration,
-        reported: q.reportedConsideration,
-        ev,
-      };
-    }
-  }
+/** Fields hashed under another name than their own; existing approvals fix these names. */
+const HASHED_AS: Record<string, string> = {
+  roundLabelAsStated: "label",
+  participantsCompleteness: "completeness",
+  kind: "dkind",
+  amountBasis: "basis",
+  amountNature: "nature",
+  disclosureRows: "rows",
+  valueStatements: "statements",
+  reportedConsideration: "reported",
+};
+
+type ReviewedRecord = Provenance & Record<string, unknown>;
+
+function canonicalContent(kind: ReviewedKind, record: ReviewedRecord): object {
+  const content: Record<string, unknown> = {
+    kind,
+    epistemic: record.epistemic,
+    ev: record.evidence,
+  };
+  for (const field of REVIEWED_FIELDS[kind]) content[HASHED_AS[field] ?? field] = record[field];
+  // Only when present, so the hash of every record without one is unchanged.
+  if (!content.sourceClassification) delete content.sourceClassification;
+  return content;
 }
 
 /**
@@ -134,57 +98,40 @@ export function canonicalContent(
  * time was the largest compile cost at scale (bench/stress, 2026-10-14). Outside a compile there is
  * no cache: review tools and tests always recompute.
  */
-let hashCache: WeakMap<object, Map<ReviewedKind, string>> | null = null;
+let hashCache: WeakMap<object, string> | null = null;
 
 /**
  * Runs `fn` with review hashes memoised per record object. Only safe while records are not
  * modified, which holds inside `compile` (it works on its own parsed copy of the corpus).
  */
 export function withReviewHashCache<T>(fn: () => T): T {
-  const previous = hashCache;
   hashCache = new WeakMap();
   try {
     return fn();
   } finally {
-    hashCache = previous;
+    hashCache = null;
   }
 }
 
-export function reviewHashFor(
-  kind: ReviewedKind,
-  record: Provenance & Record<string, unknown>,
-): string {
-  if (!hashCache) return sha256(canonicalJson(canonicalContent(kind, record)));
-  let byKind = hashCache.get(record);
-  if (!byKind) hashCache.set(record, (byKind = new Map()));
-  const hit = byKind.get(kind);
-  if (hit !== undefined) return hit;
+export function reviewHashFor(kind: ReviewedKind, record: ReviewedRecord): string {
+  const cached = hashCache?.get(record);
+  if (cached) return cached;
   const hash = sha256(canonicalJson(canonicalContent(kind, record)));
-  byKind.set(kind, hash);
+  hashCache?.set(record, hash);
   return hash;
-}
-
-/** True only for a verified record whose review hash matches its current content. */
-export function hasValidReview(
-  kind: ReviewedKind,
-  record: Provenance & Record<string, unknown>,
-): boolean {
-  return (
-    record.verification === "verified" &&
-    record.review !== null &&
-    record.review.hash === reviewHashFor(kind, record)
-  );
 }
 
 /**
  * True when a record's review still matches its content, whatever its current state. Used only to
  * show a superseded value as history; a current value always needs `hasValidReview`.
  */
-export function hasIntactReview(
-  kind: ReviewedKind,
-  record: Provenance & Record<string, unknown>,
-): boolean {
+export function hasIntactReview(kind: ReviewedKind, record: ReviewedRecord): boolean {
   return record.review !== null && record.review.hash === reviewHashFor(kind, record);
+}
+
+/** True only for a verified record whose review hash matches its current content. */
+export function hasValidReview(kind: ReviewedKind, record: ReviewedRecord): boolean {
+  return record.verification === "verified" && hasIntactReview(kind, record);
 }
 
 /**
@@ -194,7 +141,7 @@ export function hasIntactReview(
  */
 export function sealDemoCorpus(corpus: Corpus, at: string): Corpus {
   if (!corpus.isDemo) throw new Error("sealDemoCorpus may only be used on demo corpora");
-  const seal = <T extends Provenance & Record<string, unknown>>(kind: ReviewedKind, record: T): T =>
+  const seal = <T extends ReviewedRecord>(kind: ReviewedKind, record: T): T =>
     // Superseded fixtures were verified when approved, so they carry a review too.
     record.verification === "verified" || record.verification === "superseded"
       ? { ...record, review: { by: "demo-fixture", at, hash: reviewHashFor(kind, record) } }

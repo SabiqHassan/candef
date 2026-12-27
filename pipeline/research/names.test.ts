@@ -46,6 +46,9 @@ describe("consortium detection", () => {
   });
   it("does not flag a single company whose name contains 'and'", () => {
     expect(isConsortiumName("Smith and Jones Ltd.")).toBe(false);
+    // One company written twice (English|French) is not two parties.
+    expect(isConsortiumName("Smith & Jones Inc.|Smith & Jones Inc.")).toBe(false);
+    expect(isConsortiumName("Alpha Inc. and Beta Ltd.|Alpha Inc. et Beta Ltée")).toBe(true);
     expect(isConsortiumName("Research and Development Co.")).toBe(false);
   });
 });

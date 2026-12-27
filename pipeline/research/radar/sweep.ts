@@ -5,7 +5,8 @@
  * the runbook's job (docs/RADAR.md), after the primary source is read.
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
+import { setTimeout } from "node:timers/promises";
 import type { Corpus } from "../../../src/domain/schema/corpus";
 import { robotsAllows, USER_AGENT, visibleText } from "../capture";
 import {
@@ -37,14 +38,13 @@ import {
   type RadarSource,
 } from "./sources";
 
-export type LeadKind = "private_round" | "government_announcement" | "news";
 /** existing: about a CANDEF company; candidate: possibly a new company in scope; low/fund: listed in leads.json only. */
-export type Relevance = "existing" | "candidate" | "low" | "fund";
+type Relevance = "existing" | "candidate" | "low" | "fund";
 
-export interface RadarLead {
+interface RadarLead {
   id: string;
   source: string;
-  kind: LeadKind;
+  kind: "private_round" | "government_announcement" | "news";
   relevance: Relevance;
   /** Filing date or publication date, YYYY-MM-DD when known. */
   date: string | null;
@@ -53,23 +53,7 @@ export interface RadarLead {
   reportedName: string | null;
   place: string | null;
   matches: (OrgRef & { how: "exact-name" | "mention" })[];
-  formD?: Pick<
-    FormD,
-    | "accession"
-    | "cik"
-    | "submissionType"
-    | "isAmendment"
-    | "previousAccession"
-    | "industryGroup"
-    | "investmentFundType"
-    | "totalOfferingAmount"
-    | "totalAmountSold"
-    | "dateOfFirstSale"
-    | "firstSaleYetToOccur"
-    | "securities"
-    | "jurisdictionOfInc"
-    | "yearOfInc"
-  >;
+  formD?: ReturnType<typeof formDLead>["formD"];
   /** Dollar amounts as written in an announcement (short facts, not excerpts). */
   amounts?: string[];
   department?: string;
@@ -78,31 +62,7 @@ export interface RadarLead {
   federal?: FederalRows | null;
 }
 
-export interface RadarState {
-  version: 1;
-  sec: { lastCompleteDate: string | null; ciks: Record<string, string>; seen: string[] };
-  gcnews: { lastRunDate: string | null; seen: string[] };
-  rss: Record<string, { seen: string[] }>;
-  sweeps: { at: string; since: string; until: string; leads: number; dir: string }[];
-}
-
-export interface SweepStats {
-  requests: number;
-  sec: {
-    days: number;
-    indexFiles: number;
-    formD: number;
-    fetched: number;
-    canadian: number;
-    skippedKnownForeign: number;
-    stoppedEarly: boolean;
-  };
-  gcnews: { feeds: number; items: number; opened: number };
-  rss: { feeds: number; items: number };
-  notes: string[];
-}
-
-export interface SweepOptions {
+interface SweepOptions {
   corpus: Corpus;
   cacheDir: string;
   /** YYYY-MM-DD (the sweep's date). */
@@ -118,24 +78,14 @@ export interface SweepOptions {
   /** grant-ask lead index (JSON lines), used to flag new filers that have federal defence or space rows. */
   federalIndexFile?: string | null;
   fetchImpl?: typeof fetch;
-  sleep?: (ms: number) => Promise<void>;
+  sleep?: (ms: number) => Promise<unknown>;
   now?: () => number;
   log?: (message: string) => void;
   /** Write nothing (state or leads); print only. */
   dryRun?: boolean;
 }
 
-export interface SweepResult {
-  leads: RadarLead[];
-  stats: SweepStats;
-  since: { sec: string; gcnews: string };
-  until: string;
-  dir: string | null;
-  markdown: string;
-}
-
-const SEEN_CAP = 20000;
-const CORE_INDUSTRIES = new Set([
+const CORE_INDUSTRIES = new Set<string | null>([
   "Computers",
   "Telecommunications",
   "Other Technology",
@@ -148,6 +98,8 @@ const CORE_INDUSTRIES = new Set([
   "Electric Utilities",
 ]);
 
+type FeedItem = ReturnType<typeof parseFeed>[number];
+
 /** YYYY-MM-DD from an ISO or RFC 822 date, or null. */
 function isoDate(raw: string | null): string | null {
   if (!raw) return null;
@@ -156,31 +108,32 @@ function isoDate(raw: string | null): string | null {
   return Number.isNaN(d.getTime()) ? null : d.toISOString().slice(0, 10);
 }
 
-export function emptyState(): RadarState {
-  return {
-    version: 1,
-    sec: { lastCompleteDate: null, ciks: {}, seen: [] },
-    gcnews: { lastRunDate: null, seen: [] },
-    rss: {},
-    sweeps: [],
-  };
-}
+const writeJson = (file: string, value: unknown) =>
+  writeFileSync(file, JSON.stringify(value, null, 2) + "\n");
+
+const newState = () => ({
+  version: 1,
+  sec: {
+    lastCompleteDate: null as string | null,
+    ciks: {} as Record<string, string>,
+    seen: [] as string[],
+  },
+  gcnews: { lastRunDate: null as string | null, seen: [] as string[] },
+  rss: {} as Record<string, { seen: string[] }>,
+  sweeps: [] as { at: string; since: string; until: string; leads: number; dir: string }[],
+});
+type RadarState = ReturnType<typeof newState>;
 
 export function loadState(cacheDir: string): RadarState {
   const file = join(cacheDir, "radar", "state.json");
-  if (!existsSync(file)) return emptyState();
-  const s = JSON.parse(readFileSync(file, "utf8")) as RadarState;
-  return { ...emptyState(), ...s };
+  return { ...newState(), ...(existsSync(file) && JSON.parse(readFileSync(file, "utf8"))) };
 }
 
 function saveState(cacheDir: string, state: RadarState) {
-  const trim = (a: string[]) => a.slice(-SEEN_CAP);
-  state.sec.seen = trim(state.sec.seen);
-  state.gcnews.seen = trim(state.gcnews.seen);
-  for (const k of Object.keys(state.rss)) state.rss[k]!.seen = trim(state.rss[k]!.seen);
+  for (const source of [state.sec, state.gcnews, ...Object.values(state.rss)])
+    source.seen = source.seen.slice(-20_000);
   state.sweeps = state.sweeps.slice(-200);
-  mkdirSync(join(cacheDir, "radar"), { recursive: true });
-  writeFileSync(join(cacheDir, "radar", "state.json"), JSON.stringify(state, null, 2) + "\n");
+  writeJson(join(cacheDir, "radar", "state.json"), state);
 }
 
 export function addDays(date: string, days: number): string {
@@ -189,160 +142,134 @@ export function addDays(date: string, days: number): string {
   return d.toISOString().slice(0, 10);
 }
 
-/** Weekdays from `since` to `until`, inclusive (EDGAR publishes no index on weekends). */
+/** Weekdays from `since` to `until`, inclusive, at most 401 (EDGAR publishes no index on weekends). */
 export function weekdays(since: string, until: string): string[] {
   const out: string[] = [];
-  for (let d = since; d <= until; d = addDays(d, 1)) {
-    const day = new Date(`${d}T00:00:00Z`).getUTCDay();
-    if (day !== 0 && day !== 6) out.push(d);
-    if (out.length > 400) break;
-  }
+  for (let d = since; d <= until && out.length <= 400; d = addDays(d, 1))
+    if (new Date(`${d}T00:00:00Z`).getUTCDay() % 6 !== 0) out.push(d);
   return out;
 }
 
 export function dailyIndexUrl(date: string): string {
   const [y, m, d] = date.split("-");
-  const q = Math.floor((Number(m) - 1) / 3) + 1;
-  return `${SEC_FORM_D.url}${y}/QTR${q}/form.${y}${m}${d}.idx`;
+  return `${SEC_FORM_D.url}${y}/QTR${Math.ceil(Number(m) / 3)}/form.${y}${m}${d}.idx`;
 }
 
 /** Robots-aware, per-host throttled GET. A host whose robots.txt cannot be read (5xx, network) is skipped. */
 class PoliteClient {
   requests = 0;
-  private robots = new Map<string, string | null | "deny">();
+  /** Per host: its rules ("" when it has none), or null when they could not be read. */
+  private robots = new Map<string, string | null>();
   private next = new Map<string, number>();
-  constructor(
-    private readonly doFetch: typeof fetch,
-    private readonly sleep: (ms: number) => Promise<void>,
-    private readonly now: () => number,
-  ) {}
+  constructor(private readonly o: Pick<SweepOptions, "fetchImpl" | "sleep" | "now">) {}
 
-  private async throttle(host: string, rate: number) {
-    const wait = (this.next.get(host) ?? 0) - this.now();
-    if (wait > 0) await this.sleep(wait);
-    this.next.set(host, this.now() + 1000 / rate);
+  private async request(url: URL, rate: number, timeoutMs: number, init: RequestInit = {}) {
+    const { fetchImpl = fetch, sleep = setTimeout, now = Date.now } = this.o;
+    const wait = (this.next.get(url.host) ?? 0) - now();
+    if (wait > 0) await sleep(wait);
+    this.next.set(url.host, now() + 1000 / rate);
+    const res = await fetchImpl(url, {
+      headers: { "user-agent": USER_AGENT },
+      signal: AbortSignal.timeout(timeoutMs),
+      ...init,
+    });
+    this.requests++;
+    return res;
   }
 
-  async get(
-    url: string,
-    rate: number,
-  ): Promise<{ ok: true; status: number; text: string } | { ok: false; reason: string }> {
-    const u = new URL(url);
-    if (!this.robots.has(u.host)) {
-      await this.throttle(u.host, rate);
-      try {
-        const r = await this.doFetch(new URL("/robots.txt", u), {
-          headers: { "user-agent": USER_AGENT },
-          signal: AbortSignal.timeout(20_000),
-        });
-        this.requests++;
-        this.robots.set(
-          u.host,
-          r.ok ? await r.text() : r.status === 404 || r.status === 410 ? null : "deny",
-        );
-      } catch {
-        this.robots.set(u.host, "deny");
-      }
-    }
-    const robots = this.robots.get(u.host);
-    if (robots === "deny")
-      return { ok: false, reason: `robots.txt of ${u.host} could not be read` };
-    if (robots && !robotsAllows(robots, USER_AGENT, u.pathname + u.search))
-      return { ok: false, reason: `robots.txt of ${u.host} disallows ${u.pathname}` };
-    await this.throttle(u.host, rate);
+  private async readRobots(url: URL, rate: number): Promise<string | null> {
     try {
-      const res = await this.doFetch(u, {
-        headers: { "user-agent": USER_AGENT },
-        redirect: "follow",
-        signal: AbortSignal.timeout(30_000),
-      });
-      this.requests++;
-      return { ok: true, status: res.status, text: await res.text() };
+      const res = await this.request(new URL("/robots.txt", url), rate, 20_000);
+      if (res.ok) return await res.text();
+      return res.status === 404 || res.status === 410 ? "" : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** `error` is null only for HTTP 200; `status` is 0 when no answer was read. */
+  async get(address: string, { ratePerSecond: rate }: RadarSource) {
+    const url = new URL(address);
+    const failed = (error: string) => ({ status: 0, text: "", error });
+    if (!this.robots.has(url.host)) this.robots.set(url.host, await this.readRobots(url, rate));
+    const robots = this.robots.get(url.host) ?? null;
+    if (robots === null) return failed(`robots.txt of ${url.host} could not be read`);
+    if (robots && !robotsAllows(robots, USER_AGENT, url.pathname + url.search))
+      return failed(`robots.txt of ${url.host} disallows ${url.pathname}`);
+    try {
+      const res = await this.request(url, rate, 30_000, { redirect: "follow" });
+      const text = await res.text();
+      return { status: res.status, text, error: res.status === 200 ? null : `HTTP ${res.status}` };
     } catch (e) {
-      return { ok: false, reason: `${u.host}: ${(e as Error).message}` };
+      return failed(`${url.host}: ${(e as Error).message}`);
     }
   }
 }
 
 function place(city: string | null, code: string | null): string | null {
-  const prov = code ? CANADA_STATE_CODES[code.toUpperCase()] : undefined;
-  const c = city
-    ? city.replace(/\b\w+/g, (w) => w[0]!.toUpperCase() + w.slice(1).toLowerCase())
-    : null;
-  return [c, prov].filter(Boolean).join(", ") || null;
+  const name = city?.replace(/\b\w+/g, (w) => w[0]!.toUpperCase() + w.slice(1).toLowerCase());
+  const province = code && CANADA_STATE_CODES[code.toUpperCase()];
+  return [name, province].filter(Boolean).join(", ") || null;
 }
 
-export function formDLead(d: FormD, index: NameIndex): RadarLead {
-  const reported = d.entityName ?? d.filerName;
-  const matches = new Map<string, OrgRef & { how: "exact-name" }>();
-  for (const n of new Set([reported, d.filerName]))
-    for (const m of matchName(index, n)) matches.set(m.orgId, { ...m, how: "exact-name" });
-  const fund =
-    Boolean(d.investmentFundType) ||
-    d.industryGroup === "Pooled Investment Fund" ||
-    d.securities.includes("pooled investment fund interest");
-  const relevance: Relevance = matches.size
-    ? "existing"
-    : fund
-      ? "fund"
-      : d.industryGroup && CORE_INDUSTRIES.has(d.industryGroup)
-        ? "candidate"
-        : "low";
-  const canadian = isCanadianStateCode(d.businessState) ? d.businessState : d.issuerState;
+export function formDLead(d: FormD, index: NameIndex) {
+  const {
+    filedOn,
+    filerName,
+    businessState,
+    businessCity,
+    entityName,
+    issuerState,
+    issuerCity,
+    ...formD
+  } = d;
+  const reportedName = entityName ?? filerName;
+  const matches = new Map(
+    [reportedName, filerName]
+      .flatMap((name) => matchName(index, name))
+      .map((org) => [org.orgId, { ...org, how: "exact-name" as const }]),
+  );
+  const relevance = (): Relevance => {
+    if (matches.size) return "existing";
+    if (
+      d.investmentFundType ||
+      d.industryGroup === "Pooled Investment Fund" ||
+      d.securities.includes("pooled investment fund interest")
+    )
+      return "fund";
+    return CORE_INDUSTRIES.has(d.industryGroup) ? "candidate" : "low";
+  };
   return {
     id: `sec:${d.accession}`,
     source: SEC_FORM_D.id,
-    kind: "private_round",
-    relevance,
-    date: d.filedOn,
-    title: `Form ${d.submissionType}: ${reported}`,
+    kind: "private_round" as const,
+    relevance: relevance(),
+    date: filedOn,
+    title: `Form ${d.submissionType}: ${reportedName}`,
     url: formDPrimaryDocUrl(d.cik, d.accession),
-    reportedName: reported,
-    place: place(isCanadianStateCode(d.businessState) ? d.businessCity : d.issuerCity, canadian),
+    reportedName,
+    place: isCanadianStateCode(businessState)
+      ? place(businessCity, businessState)
+      : place(issuerCity, issuerState),
     matches: [...matches.values()],
-    formD: {
-      accession: d.accession,
-      cik: d.cik,
-      submissionType: d.submissionType,
-      isAmendment: d.isAmendment,
-      previousAccession: d.previousAccession,
-      industryGroup: d.industryGroup,
-      investmentFundType: d.investmentFundType,
-      totalOfferingAmount: d.totalOfferingAmount,
-      totalAmountSold: d.totalAmountSold,
-      dateOfFirstSale: d.dateOfFirstSale,
-      firstSaleYetToOccur: d.firstSaleYetToOccur,
-      securities: d.securities,
-      jurisdictionOfInc: d.jurisdictionOfInc,
-      yearOfInc: d.yearOfInc,
-    },
+    formD,
   };
 }
 
-/** The main content of a canada.ca page (falls back to the whole page). */
-function mainText(html: string): string {
-  const m = /<main\b[\s\S]*?<\/main>/i.exec(html);
-  return visibleText(m ? m[0] : html);
-}
-
-export async function sweep(o: SweepOptions): Promise<SweepResult> {
-  const log = o.log ?? (() => {});
-  const client = new PoliteClient(
-    o.fetchImpl ?? fetch,
-    o.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))),
-    o.now ?? Date.now,
-  );
+export async function sweep(o: SweepOptions) {
+  const client = new PoliteClient(o);
   const state = loadState(o.cacheDir);
   const index = buildNameIndex(o.corpus);
   const until = o.until ?? o.today;
-  const fallback = addDays(o.today, -7);
+  const lastDay = state.sec.lastCompleteDate;
+  const weekAgo = addDays(o.today, -7);
   const since = {
-    sec:
-      o.since ?? (state.sec.lastCompleteDate ? addDays(state.sec.lastCompleteDate, 1) : fallback),
-    gcnews: o.since ?? state.gcnews.lastRunDate ?? fallback,
+    sec: o.since ?? (lastDay ? addDays(lastDay, 1) : weekAgo),
+    gcnews: o.since ?? state.gcnews.lastRunDate ?? weekAgo,
   };
   const want = (s: RadarSource) => s.enabled && (!o.only || o.only.includes(s.id));
-  const stats: SweepStats = {
+  const notes: string[] = [];
+  const stats = {
     requests: 0,
     sec: {
       days: 0,
@@ -355,255 +282,207 @@ export async function sweep(o: SweepOptions): Promise<SweepResult> {
     },
     gcnews: { feeds: 0, items: 0, opened: 0 },
     rss: { feeds: 0, items: 0 },
-    notes: [],
+    notes,
   };
   const leads: RadarLead[] = [];
+  /** A lead from a news item: its text decides the relevance (`mustNameAmount`: scope words alone are not enough). */
+  const addAnnouncement = (
+    source: RadarSource,
+    kind: RadarLead["kind"],
+    item: FeedItem,
+    text: { names: string; amounts: string; scope: string },
+    mustNameAmount: boolean,
+    department?: string,
+  ) => {
+    const mentions = findMentions(index, text.names);
+    const amounts = extractAmounts(text.amounts);
+    const inScopeWords = inScope(text.scope);
+    const candidate = inScopeWords && (amounts.length > 0 || !mustNameAmount);
+    leads.push({
+      id: `${source.id === GC_NEWS.id ? "gcnews" : source.id}:${item.link}`,
+      source: source.id,
+      kind,
+      relevance: mentions.length ? "existing" : candidate ? "candidate" : "low",
+      date: isoDate(item.published),
+      title: item.title,
+      url: item.link,
+      reportedName: null,
+      place: null,
+      matches: mentions.map((m) => ({ ...m, how: "mention" })),
+      amounts,
+      department,
+      inScopeWords,
+    });
+  };
 
   // ---- SEC Form D
-  if (want(SEC_FORM_D)) {
-    const seen = new Set(state.sec.seen);
+  const sweepFormD = async (seen: Set<string>) => {
+    const { sec } = stats;
     const max = o.maxSecRequests ?? 2500;
     const days = weekdays(since.sec, until);
-    stats.sec.days = days.length;
-    const start = client.requests;
-    outer: for (const day of days) {
-      const idx = await client.get(dailyIndexUrl(day), SEC_FORM_D.ratePerSecond);
-      if (!idx.ok) {
-        stats.notes.push(`SEC: ${idx.reason}; stopped`);
-        stats.sec.stoppedEarly = true;
-        break;
-      }
+    sec.days = days.length;
+    const stop = (note?: string) => {
+      sec.stoppedEarly = true;
+      if (note) notes.push(note);
+    };
+    for (const day of days) {
+      const idx = await client.get(dailyIndexUrl(day), SEC_FORM_D);
       if (idx.status === 404) {
         // No index for a holiday, or not yet published for today: a later sweep reads it.
-        if (day >= addDays(o.today, -1)) {
-          stats.notes.push(`SEC: no daily index yet for ${day}`);
-          break;
-        }
+        if (day >= addDays(o.today, -1)) return notes.push(`SEC: no daily index yet for ${day}`);
         state.sec.lastCompleteDate = day;
         continue;
       }
-      if (idx.status !== 200) {
-        stats.notes.push(`SEC: daily index ${day} returned HTTP ${idx.status}; stopped`);
-        stats.sec.stoppedEarly = true;
-        break;
+      if (idx.error) {
+        const what = idx.status ? `daily index ${day} returned ${idx.error}` : idx.error;
+        return stop(`SEC: ${what}; stopped`);
       }
-      stats.sec.indexFiles++;
+      sec.indexFiles++;
       const entries = parseDailyIndex(idx.text).filter((e) => FORM_D_TYPES.has(e.formType));
-      stats.sec.formD += entries.length;
-      for (const e of entries) {
-        const accession = e.path
-          .split("/")
-          .pop()!
-          .replace(/\.txt$/, "");
+      sec.formD += entries.length;
+      for (const { path, cik } of entries) {
+        const accession = basename(path, ".txt");
         if (seen.has(accession)) continue;
-        const known = state.sec.ciks[e.cik];
+        const known = state.sec.ciks[cik];
         if (known && !isCanadianStateCode(known)) {
-          stats.sec.skippedKnownForeign++;
+          sec.skippedKnownForeign++;
           seen.add(accession);
           continue;
         }
-        if (client.requests - start >= max) {
-          stats.sec.stoppedEarly = true;
-          stats.notes.push(
+        if (client.requests >= max)
+          return stop(
             `SEC: request cap (${max}) reached during ${day}; the next sweep continues from there`,
           );
-          break outer;
-        }
-        const sub = await client.get(
-          `https://www.sec.gov/Archives/${e.path}`,
-          SEC_FORM_D.ratePerSecond,
-        );
-        if (!sub.ok || sub.status !== 200) {
-          stats.notes.push(
-            `SEC: ${e.path}: ${sub.ok ? `HTTP ${sub.status}` : sub.reason} (retried next sweep)`,
-          );
-          if (sub.ok && sub.status === 429) {
-            stats.sec.stoppedEarly = true;
-            break outer;
-          }
+        const sub = await client.get(`https://www.sec.gov/Archives/${path}`, SEC_FORM_D);
+        if (sub.error) {
+          notes.push(`SEC: ${path}: ${sub.error} (retried next sweep)`);
+          if (sub.status === 429) return stop();
           continue;
         }
-        stats.sec.fetched++;
+        sec.fetched++;
         seen.add(accession);
         const d = parseFormDSubmission(sub.text);
         if (!d) continue;
         const code = d.businessState ?? d.issuerState;
-        if (code) state.sec.ciks[e.cik] = code;
-        if (!isCanadianStateCode(d.businessState) && !isCanadianStateCode(d.issuerState)) continue;
-        stats.sec.canadian++;
+        if (code) state.sec.ciks[cik] = code;
+        if (![d.businessState, d.issuerState].some(isCanadianStateCode)) continue;
+        sec.canadian++;
         leads.push(formDLead(d, index));
       }
       state.sec.lastCompleteDate = day;
-      log(`SEC ${day}: ${entries.length} Form D filings, ${stats.sec.canadian} Canadian so far`);
+      o.log?.(`SEC ${day}: ${entries.length} Form D filings, ${sec.canadian} Canadian so far`);
     }
+  };
+
+  // ---- News feeds
+  /** Reads one feed. `open` handles a new item with a funding signal: "later" leaves it for the next sweep, "stop" ends the feed. */
+  const sweepFeed = async (
+    source: RadarSource,
+    [url, label]: [string, string],
+    saved: { seen: string[] },
+    count: { feeds: number; items: number },
+    open: (item: FeedItem, head: string) => Promise<"seen" | "later" | "stop">,
+  ) => {
+    const feed = await client.get(url, source);
+    if (feed.error) return void notes.push(`${label}: ${feed.error}`);
+    count.feeds++;
+    const seen = new Set(saved.seen);
+    for (const item of parseFeed(feed.text)) {
+      if (!item.link || seen.has(item.link)) continue;
+      count.items++;
+      const head = `${item.title} ${item.summary}`;
+      const outcome = FUNDING_SIGNAL.test(head) ? await open(item, head) : "seen";
+      if (outcome === "stop") break;
+      if (outcome === "seen") seen.add(item.link);
+    }
+    saved.seen = [...seen];
+  };
+
+  const sweepGovernmentNews = async (dept: string) => {
+    const maxPages = o.maxPages ?? 150;
+    const url = GC_NEWS.url.replace("{dept}", dept).replace("{since}", since.gcnews);
+    const label = `Government news ${dept}`;
+    await sweepFeed(GC_NEWS, [url, label], state.gcnews, stats.gcnews, async (item, head) => {
+      if (stats.gcnews.opened >= maxPages) {
+        notes.push(
+          `Government news: page cap (${maxPages}) reached; the rest wait for the next sweep`,
+        );
+        return "stop";
+      }
+      const page = await client.get(item.link, GC_NEWS);
+      if (page.error) {
+        notes.push(`Government news page ${item.link}: ${page.error}`);
+        return "later";
+      }
+      stats.gcnews.opened++;
+      // The main content of a canada.ca page, or the whole page.
+      const body = visibleText(/<main\b[\s\S]*?<\/main>/i.exec(page.text)?.[0] ?? page.text);
+      const text = { names: `${item.title} ${body}`, amounts: body, scope: `${head} ${body}` };
+      const department = item.author ?? dept;
+      addAnnouncement(GC_NEWS, "government_announcement", item, text, true, department);
+      return "seen";
+    });
+  };
+
+  if (want(SEC_FORM_D)) {
+    const seen = new Set(state.sec.seen);
+    await sweepFormD(seen);
     state.sec.seen = [...seen];
   }
-
-  // ---- Government of Canada news
   if (want(GC_NEWS)) {
-    const seen = new Set(state.gcnews.seen);
-    const maxPages = o.maxPages ?? 150;
-    for (const dept of GC_NEWS.departments) {
-      const url = GC_NEWS.url.replace("{dept}", dept).replace("{since}", since.gcnews);
-      const res = await client.get(url, GC_NEWS.ratePerSecond);
-      if (!res.ok || res.status !== 200) {
-        stats.notes.push(`Government news ${dept}: ${res.ok ? `HTTP ${res.status}` : res.reason}`);
-        continue;
-      }
-      stats.gcnews.feeds++;
-      const items = parseFeed(res.text);
-      for (const item of items) {
-        if (!item.link || seen.has(item.link)) continue;
-        stats.gcnews.items++;
-        const head = `${item.title} ${item.summary}`;
-        if (!FUNDING_SIGNAL.test(head)) {
-          seen.add(item.link);
-          continue;
-        }
-        if (stats.gcnews.opened >= maxPages) {
-          stats.notes.push(
-            `Government news: page cap (${maxPages}) reached; the rest wait for the next sweep`,
-          );
-          break;
-        }
-        const page = await client.get(item.link, GC_NEWS.ratePerSecond);
-        if (!page.ok || page.status !== 200) {
-          stats.notes.push(
-            `Government news page ${item.link}: ${page.ok ? `HTTP ${page.status}` : page.reason}`,
-          );
-          continue;
-        }
-        stats.gcnews.opened++;
-        seen.add(item.link);
-        const text = mainText(page.text);
-        const mentions = findMentions(index, `${item.title} ${text}`);
-        const amounts = extractAmounts(text);
-        const inScopeWords = inScope(`${head} ${text}`);
-        leads.push({
-          id: `gcnews:${item.link}`,
-          source: GC_NEWS.id,
-          kind: "government_announcement",
-          relevance: mentions.length
-            ? "existing"
-            : inScopeWords && amounts.length
-              ? "candidate"
-              : "low",
-          date: isoDate(item.published),
-          title: item.title,
-          url: item.link,
-          reportedName: null,
-          place: null,
-          matches: mentions.map((m) => ({ ...m, how: "mention" as const })),
-          amounts,
-          department: item.author ?? dept,
-          inScopeWords,
-        });
-      }
-    }
-    state.gcnews.seen = [...seen];
+    for (const dept of GC_NEWS.departments) await sweepGovernmentNews(dept);
     state.gcnews.lastRunDate = o.today;
   }
-
-  // ---- RSS news feeds (off unless enabled in sources.ts)
+  // Off unless enabled in sources.ts.
   for (const src of RSS_SOURCES.filter(want)) {
-    const st = (state.rss[src.id] ??= { seen: [] });
-    const seen = new Set(st.seen);
-    const res = await client.get(src.url, src.ratePerSecond);
-    if (!res.ok || res.status !== 200) {
-      stats.notes.push(`${src.label}: ${res.ok ? `HTTP ${res.status}` : res.reason}`);
-      continue;
-    }
-    stats.rss.feeds++;
-    for (const item of parseFeed(res.text)) {
-      if (!item.link || seen.has(item.link)) continue;
-      seen.add(item.link);
-      stats.rss.items++;
-      const head = `${item.title} ${item.summary}`;
-      if (!FUNDING_SIGNAL.test(head)) continue;
-      const mentions = findMentions(index, head);
-      leads.push({
-        id: `${src.id}:${item.link}`,
-        source: src.id,
-        kind: "news",
-        relevance: mentions.length ? "existing" : inScope(head) ? "candidate" : "low",
-        date: isoDate(item.published),
-        title: item.title,
-        url: item.link,
-        reportedName: null,
-        place: null,
-        matches: mentions.map((m) => ({ ...m, how: "mention" as const })),
-        amounts: extractAmounts(head),
-        inScopeWords: inScope(head),
-      });
-    }
-    st.seen = [...seen];
+    const saved = (state.rss[src.id] ??= { seen: [] });
+    await sweepFeed(src, [src.url, src.label], saved, stats.rss, async (item, head) => {
+      addAnnouncement(src, "news", item, { names: head, amounts: head, scope: head }, false);
+      return "seen";
+    });
   }
 
   // ---- Flag new Form D filers that already have federal defence or space rows
-  const candidates = leads.filter((l) => l.kind === "private_round" && l.relevance === "candidate");
-  if (candidates.length && o.federalIndexFile) {
-    const rows = await federalRowsFor(
-      o.federalIndexFile,
-      candidates.map((l) => l.reportedName!),
-    );
-    for (const l of candidates) l.federal = rows.get(l.reportedName!) ?? null;
+  const filers = leads.filter((l) => l.kind === "private_round" && l.relevance === "candidate");
+  if (filers.length && o.federalIndexFile) {
+    const names = filers.map((l) => l.reportedName!);
+    const rows = await federalRowsFor(o.federalIndexFile, names);
+    for (const l of filers) l.federal = rows.get(l.reportedName!) ?? null;
   }
 
   stats.requests = client.requests;
-  const result: SweepResult = {
-    leads: sortLeads(leads),
-    stats,
-    since,
-    until,
-    dir: null,
-    markdown: "",
-  };
   // UTC time of day keeps two sweeps on one day apart.
-  const stamp = `${o.today}T${new Date(o.now ? o.now() : Date.now()).toISOString().slice(11, 16).replace(":", "")}Z`;
-  result.markdown = renderLeadsMarkdown(result, stamp);
-  if (!o.dryRun) {
-    const dir = join(o.cacheDir, "radar", stamp);
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(
-      join(dir, "leads.json"),
-      JSON.stringify(
-        {
-          format: "candef-radar-leads",
-          version: 1,
-          stamp,
-          since,
-          until,
-          stats,
-          leads: result.leads,
-        },
-        null,
-        2,
-      ) + "\n",
-    );
-    writeFileSync(join(dir, "leads.md"), result.markdown);
-    state.sweeps.push({ at: stamp, since: since.sec, until, leads: leads.length, dir });
-    saveState(o.cacheDir, state);
-    result.dir = dir;
-  }
-  return result;
+  const time = new Date((o.now ?? Date.now)()).toISOString().slice(11, 16).replace(":", "");
+  const stamp = `${o.today}T${time}Z`;
+  const found = { since, until, stats, leads: sortLeads(leads) };
+  const markdown = renderLeadsMarkdown(found, stamp);
+  if (o.dryRun) return { ...found, dir: null, markdown };
+  const dir = join(o.cacheDir, "radar", stamp);
+  mkdirSync(dir, { recursive: true });
+  writeJson(join(dir, "leads.json"), {
+    format: "candef-radar-leads",
+    version: 1,
+    stamp,
+    ...found,
+  });
+  writeFileSync(join(dir, "leads.md"), markdown);
+  state.sweeps.push({ at: stamp, since: since.sec, until, leads: leads.length, dir });
+  saveState(o.cacheDir, state);
+  return { ...found, dir, markdown };
 }
+type SweepFindings = Omit<Awaited<ReturnType<typeof sweep>>, "dir" | "markdown">;
 
-const RANK: Record<Relevance, number> = { existing: 0, candidate: 1, low: 2, fund: 3 };
-
-function federalWeight(l: RadarLead): number {
-  const f = l.federal;
-  return f ? f.dndContractValue + f.csaValue + f.grantValue : -1;
-}
-
-/** A Form D amount as a number for sorting ("Indefinite" and blanks sort as 0). */
-const dollars = (v: string | null | undefined) => (v && /^\d+$/.test(v) ? Number(v) : 0);
-
-export function sortLeads(leads: RadarLead[]): RadarLead[] {
-  return [...leads].sort(
+function sortLeads(leads: RadarLead[]): RadarLead[] {
+  const rank: Relevance[] = ["existing", "candidate", "low", "fund"];
+  const federal = ({ federal: f }: RadarLead) =>
+    f ? f.dndContractValue + f.csaValue + f.grantValue : -1;
+  /** "Indefinite" and blanks sort as 0. */
+  const sold = ({ formD }: RadarLead) => Number(/^\d+$/.exec(formD?.totalAmountSold ?? "") ?? 0);
+  return leads.sort(
     (a, b) =>
-      RANK[a.relevance] - RANK[b.relevance] ||
-      federalWeight(b) - federalWeight(a) ||
-      dollars(b.formD?.totalAmountSold) - dollars(a.formD?.totalAmountSold) ||
+      rank.indexOf(a.relevance) - rank.indexOf(b.relevance) ||
+      federal(b) - federal(a) ||
+      sold(b) - sold(a) ||
       (b.date ?? "").localeCompare(a.date ?? ""),
   );
 }
@@ -613,14 +492,16 @@ export function sortLeads(leads: RadarLead[]): RadarLead[] {
 const cell = (s: string | null | undefined) =>
   (s ?? "").replace(/\|/g, "/").replace(/\s+/g, " ").trim();
 
-function usd(v: string | null | undefined): string {
-  if (!v) return "?";
-  return /^\d+$/.test(v) ? `$${Number(v).toLocaleString("en-US")}` : v;
+/** A markdown table, or the `none` lines when there are no rows. */
+function table(header: string, rows: string[][], none: string[] = []): string[] {
+  if (!rows.length) return none;
+  const rule = header.split("|").map(() => "---");
+  return [header, ...[rule, ...rows].map((r) => r.join(" | "))].map((r) => `| ${r} |`);
 }
 
-function money(l: RadarLead): string {
-  const f = l.formD!;
-  return `${usd(f.totalAmountSold)} of ${usd(f.totalOfferingAmount)}`;
+function usd(v: string | null): string {
+  if (!v) return "?";
+  return /^\d+$/.test(v) ? `$${Number(v).toLocaleString("en-US")}` : v;
 }
 
 /** null: looked up in the lead index and not found; undefined: not looked up (no index file). */
@@ -631,99 +512,93 @@ function federalCell(f: FederalRows | null | undefined): string {
   return `tier ${f.tier}; DND contracts ${m(f.dndContractValue)}, CSA ${m(f.csaValue)}, grants ${m(f.grantValue)} (index, not verified)`;
 }
 
-export function renderLeadsMarkdown(r: SweepResult, stamp: string): string {
-  const by = (kind: LeadKind, rel: Relevance) =>
-    r.leads.filter((l) => l.kind === kind && l.relevance === rel);
-  const lines: string[] = [];
-  lines.push(`# Rounds radar, sweep ${stamp}`, "");
-  lines.push(
+type Round = RadarLead & Required<Pick<RadarLead, "formD">>;
+
+function renderLeadsMarkdown(r: SweepFindings, stamp: string): string {
+  const rounds = (relevance: Relevance) =>
+    r.leads.filter((l): l is Round => !!l.formD && l.relevance === relevance);
+  const sold = ({ formD }: Round) =>
+    `${usd(formD.totalAmountSold)} of ${usd(formD.totalOfferingAmount)}`;
+  const announcements = (relevance: Relevance) =>
+    (["government_announcement", "news"] as const).flatMap((kind) =>
+      r.leads.filter((l) => l.kind === kind && l.relevance === relevance),
+    );
+  const companies = (l: RadarLead) =>
+    cell(l.matches.map((m) => `${m.name} (${m.slug})`).join("; "));
+  const linked = (l: RadarLead) => `[${cell(l.title)}](${l.url})`;
+  const amounts = (l: RadarLead) => cell(l.amounts?.join(", "));
+
+  const [ourRounds, newRounds] = [rounds("existing"), rounds("candidate")];
+  const [ourNews, newNews] = [announcements("existing"), announcements("candidate")];
+  const { sec, gcnews, rss, notes, requests } = r.stats;
+  return [
+    `# Rounds radar, sweep ${stamp}`,
+    "",
     "Internal. **Leads only: nothing here is evidence.** For each lead, follow docs/RADAR.md section 3 (read the primary source, then record). Kept in research-cache/ (never committed).",
     "",
-  );
-  lines.push(
-    `Window: Form D from ${r.since.sec}, government news from ${r.since.gcnews}, to ${r.until}. Requests made: ${r.stats.requests}.`,
+    `Window: Form D from ${r.since.sec}, government news from ${r.since.gcnews}, to ${r.until}. Requests made: ${requests}.`,
     "",
-  );
-
-  const roundsExisting = by("private_round", "existing");
-  lines.push(`## 1. Private rounds at companies already in CANDEF (${roundsExisting.length})`, "");
-  if (roundsExisting.length) {
-    lines.push(
-      "| Filed | CANDEF company | Filer as reported | Place | Sold of offered (USD, as filed) | First sale | Securities | Form D |",
-      "| --- | --- | --- | --- | --- | --- | --- | --- |",
-    );
-    for (const l of roundsExisting)
-      lines.push(
-        `| ${cell(l.date)} | ${cell(l.matches.map((m) => `${m.name} (${m.slug})`).join("; "))} | ${cell(l.reportedName)} | ${cell(l.place)} | ${money(l)} | ${cell(l.formD!.firstSaleYetToOccur ? "yet to occur" : l.formD!.dateOfFirstSale)} | ${cell(l.formD!.securities.join(", "))} | [${l.formD!.submissionType}${l.formD!.isAmendment ? " (amendment)" : ""}](${l.url}) |`,
-      );
-  } else lines.push("None this sweep.");
-  lines.push("");
-
-  const govExisting = by("government_announcement", "existing").concat(by("news", "existing"));
-  lines.push(`## 2. Announcements naming CANDEF companies (${govExisting.length})`, "");
-  if (govExisting.length) {
-    lines.push(
-      "| Date | Announcement | Companies named (mention: confirm the entity) | Amounts in text |",
-      "| --- | --- | --- | --- |",
-    );
-    for (const l of govExisting)
-      lines.push(
-        `| ${cell(l.date)} | [${cell(l.title)}](${l.url}) | ${cell(l.matches.map((m) => `${m.name} (${m.slug})`).join("; "))} | ${cell((l.amounts ?? []).join(", "))} |`,
-      );
-  } else lines.push("None this sweep.");
-  lines.push("");
-
-  const roundsNew = by("private_round", "candidate");
-  lines.push(
-    `## 3. New Canadian companies with private rounds (${roundsNew.length} candidates)`,
+    `## 1. Private rounds at companies already in CANDEF (${ourRounds.length})`,
     "",
-  );
-  lines.push(
+    ...table(
+      "Filed | CANDEF company | Filer as reported | Place | Sold of offered (USD, as filed) | First sale | Securities | Form D",
+      ourRounds.map((l) => [
+        cell(l.date),
+        companies(l),
+        cell(l.reportedName),
+        cell(l.place),
+        sold(l),
+        cell(l.formD.firstSaleYetToOccur ? "yet to occur" : l.formD.dateOfFirstSale),
+        cell(l.formD.securities.join(", ")),
+        `[${l.formD.submissionType}${l.formD.isAmendment ? " (amendment)" : ""}](${l.url})`,
+      ]),
+      ["None this sweep."],
+    ),
+    "",
+    `## 2. Announcements naming CANDEF companies (${ourNews.length})`,
+    "",
+    ...table(
+      "Date | Announcement | Companies named (mention: confirm the entity) | Amounts in text",
+      ourNews.map((l) => [cell(l.date), linked(l), companies(l), amounts(l)]),
+      ["None this sweep."],
+    ),
+    "",
+    `## 3. New Canadian companies with private rounds (${newRounds.length} candidates)`,
+    "",
     "Not in CANDEF. Candidates for a future batch only after the scope check (defence, security, space or dual-use, P-01). Filers with federal defence or space rows are listed first.",
     "",
-  );
-  if (roundsNew.length) {
-    lines.push(
-      "| Filed | Filer | Place | Industry (as filed) | Sold of offered (USD) | Federal rows | Form D |",
-      "| --- | --- | --- | --- | --- | --- | --- |",
-    );
-    for (const l of roundsNew)
-      lines.push(
-        `| ${cell(l.date)} | ${cell(l.reportedName)} | ${cell(l.place)} | ${cell(l.formD!.industryGroup)} | ${money(l)} | ${cell(federalCell(l.federal))} | [${l.formD!.submissionType}](${l.url}) |`,
-      );
-  }
-  lines.push("");
-
-  const govNew = by("government_announcement", "candidate").concat(by("news", "candidate"));
-  lines.push(
-    `## 4. Funding announcements in scope, no CANDEF company named (${govNew.length})`,
+    ...table(
+      "Filed | Filer | Place | Industry (as filed) | Sold of offered (USD) | Federal rows | Form D",
+      newRounds.map((l) => [
+        cell(l.date),
+        cell(l.reportedName),
+        cell(l.place),
+        cell(l.formD.industryGroup),
+        sold(l),
+        cell(federalCell(l.federal)),
+        `[${l.formD.submissionType}](${l.url})`,
+      ]),
+    ),
     "",
-  );
-  if (govNew.length) {
-    lines.push("| Date | Announcement | From | Amounts in text |", "| --- | --- | --- | --- |");
-    for (const l of govNew)
-      lines.push(
-        `| ${cell(l.date)} | [${cell(l.title)}](${l.url}) | ${cell(l.department ?? l.source)} | ${cell((l.amounts ?? []).join(", "))} |`,
-      );
-  }
-  lines.push("");
-
-  const low = r.leads.filter((l) => l.relevance === "low" || l.relevance === "fund");
-  lines.push("## 5. Not listed (details in leads.json)", "");
-  lines.push(
-    `- Canadian Form D filings by pooled investment funds: ${low.filter((l) => l.relevance === "fund").length}.`,
-    `- Canadian Form D filings in other industries (real estate, finance, mining, health care, retail and similar): ${low.filter((l) => l.kind === "private_round" && l.relevance === "low").length}.`,
-    `- Announcements opened without scope words or amounts: ${low.filter((l) => l.kind !== "private_round").length}.`,
+    `## 4. Funding announcements in scope, no CANDEF company named (${newNews.length})`,
     "",
-  );
-  lines.push("## Run notes", "");
-  const s = r.stats;
-  lines.push(
-    `- SEC: ${s.sec.days} weekday(s), ${s.sec.indexFiles} daily index file(s), ${s.sec.formD} Form D filings, ${s.sec.fetched} submissions read, ${s.sec.skippedKnownForeign} skipped (filer known to be outside Canada), ${s.sec.canadian} Canadian.${s.sec.stoppedEarly ? " **Stopped early; the next sweep continues.**" : ""}`,
-    `- Government of Canada news: ${s.gcnews.feeds} feed(s), ${s.gcnews.items} new item(s), ${s.gcnews.opened} release(s) opened.`,
-    `- News feeds: ${s.rss.feeds} feed(s), ${s.rss.items} item(s).`,
-  );
-  for (const n of s.notes) lines.push(`- ${n}`);
-  lines.push("");
-  return lines.join("\n");
+    ...table(
+      "Date | Announcement | From | Amounts in text",
+      newNews.map((l) => [cell(l.date), linked(l), cell(l.department ?? l.source), amounts(l)]),
+    ),
+    "",
+    "## 5. Not listed (details in leads.json)",
+    "",
+    `- Canadian Form D filings by pooled investment funds: ${rounds("fund").length}.`,
+    `- Canadian Form D filings in other industries (real estate, finance, mining, health care, retail and similar): ${rounds("low").length}.`,
+    `- Announcements opened without scope words or amounts: ${announcements("low").length}.`,
+    "",
+    "## Run notes",
+    "",
+    `- SEC: ${sec.days} weekday(s), ${sec.indexFiles} daily index file(s), ${sec.formD} Form D filings, ${sec.fetched} submissions read, ${sec.skippedKnownForeign} skipped (filer known to be outside Canada), ${sec.canadian} Canadian.${sec.stoppedEarly ? " **Stopped early; the next sweep continues.**" : ""}`,
+    `- Government of Canada news: ${gcnews.feeds} feed(s), ${gcnews.items} new item(s), ${gcnews.opened} release(s) opened.`,
+    `- News feeds: ${rss.feeds} feed(s), ${rss.items} item(s).`,
+    ...notes.map((n) => `- ${n}`),
+    "",
+  ].join("\n");
 }

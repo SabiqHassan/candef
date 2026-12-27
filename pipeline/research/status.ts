@@ -3,93 +3,62 @@
  * each research topic, how many records await review, and whether it is published.
  */
 import type { Corpus } from "../../src/domain/schema/corpus";
+import type { ResearchState } from "../../src/domain/schema/snapshot";
 import { compile } from "../compile/compile";
 import { FactIndex } from "../compile/facts";
 
-export interface CompanyStatus {
-  id: string;
-  name: string;
-  eligibility: string;
-  topics: Record<"identity" | "financing" | "agreements" | "eligibility", string>;
-  proposed: number;
-  published: boolean;
+const HEADER = [
+  "Company",
+  "Eligibility",
+  "Identity",
+  "Financing",
+  "Agreements",
+  "Elig. research",
+  "Proposed",
+  "Published",
+];
+
+function topicLabel({ state, outcome }: ResearchState): string {
+  if (state === "not_researched") return "—";
+  if (state === "stale") return "stale";
+  if (outcome === "none_found") return "none";
+  return outcome === "partial" ? "partial" : "done";
 }
 
-const TOPICS = ["identity", "financing", "agreements", "eligibility"] as const;
-
-export function pilotStatus(corpus: Corpus, today: string): CompanyStatus[] {
+/** A table with one line per company, or null when research/ holds none. */
+export function pilotStatus(corpus: Corpus, today: string): string | null {
   const facts = new FactIndex(corpus, today);
-  const result = compile(corpus, { today });
+  const { snapshot } = compile(corpus, { today });
   const published = new Set(
-    (result.snapshot?.organizations ?? []).filter((o) => o.scope === "universe").map((o) => o.id),
+    snapshot?.organizations.filter((o) => o.scope === "universe").map((o) => o.id),
   );
-  return corpus.organizations
-    .filter((o) => o.kind === "company" && !o.mergedInto)
-    .map((o) => {
-      const elig = facts.fact<{ decision: string }>(o.id, "eligibility");
-      const proposed =
-        corpus.assertions.filter((a) => a.subjectId === o.id && a.verification === "proposed")
-          .length +
-        corpus.rounds.filter((r) => r.companyId === o.id && r.verification === "proposed").length +
-        corpus.agreements.filter(
-          (g) => g.verification === "proposed" && g.parties.some((p) => p.orgId === o.id),
-        ).length;
-      const topics = Object.fromEntries(
-        TOPICS.map((t) => {
-          const r = facts.researchState(o.id, t);
-          return [
-            t,
-            r.state === "not_researched"
-              ? "—"
-              : r.state === "stale"
-                ? "stale"
-                : r.outcome === "none_found"
-                  ? "none"
-                  : r.outcome === "partial"
-                    ? "partial"
-                    : "done",
-          ];
-        }),
-      ) as CompanyStatus["topics"];
-      return {
-        id: o.id,
-        name: o.name,
-        eligibility:
-          elig.state === "verified"
-            ? (elig.value?.decision ?? "?")
-            : elig.state === "unconfirmed"
-              ? "proposed"
-              : "—",
-        topics,
-        proposed,
-        published: published.has(o.id),
-      };
-    })
-    .sort((a, b) => a.name.localeCompare(b.name));
-}
+  const eligibility = (id: string) => {
+    const { state, value } = facts.fact<{ decision: string }>(id, "eligibility");
+    if (state === "verified") return value?.decision ?? "?";
+    return state === "unconfirmed" ? "proposed" : "—";
+  };
+  const proposedFor = (id: string) =>
+    [
+      ...corpus.assertions.filter((a) => a.subjectId === id),
+      ...corpus.rounds.filter((r) => r.companyId === id),
+      ...corpus.agreements.filter((g) => g.parties.some((p) => p.orgId === id)),
+    ].filter((r) => r.verification === "proposed").length;
 
-export function formatStatus(rows: CompanyStatus[]): string {
-  const header = [
-    "Company",
-    "Eligibility",
-    "Identity",
-    "Financing",
-    "Agreements",
-    "Elig. research",
-    "Proposed",
-    "Published",
-  ];
-  const lines = rows.map((r) => [
-    r.name,
-    r.eligibility,
-    r.topics.identity,
-    r.topics.financing,
-    r.topics.agreements,
-    r.topics.eligibility,
-    String(r.proposed),
-    r.published ? "yes" : "no",
-  ]);
-  const widths = header.map((h, i) => Math.max(h.length, ...lines.map((l) => l[i]!.length)));
-  const fmt = (cells: string[]) => cells.map((c, i) => c.padEnd(widths[i]!)).join("  ");
-  return [fmt(header), fmt(widths.map((w) => "-".repeat(w))), ...lines.map(fmt)].join("\n");
+  const rows = corpus.organizations
+    .filter((o) => o.kind === "company" && !o.mergedInto)
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((o) => [
+      o.name,
+      eligibility(o.id),
+      ...(["identity", "financing", "agreements", "eligibility"] as const).map((topic) =>
+        topicLabel(facts.researchState(o.id, topic)),
+      ),
+      String(proposedFor(o.id)),
+      published.has(o.id) ? "yes" : "no",
+    ]);
+  if (!rows.length) return null;
+  const widths = HEADER.map((_, i) => Math.max(...[HEADER, ...rows].map((r) => r[i]!.length)));
+  return [HEADER, widths.map((w) => "-".repeat(w)), ...rows]
+    .map((cells) => cells.map((c, i) => c.padEnd(widths[i]!)).join("  "))
+    .join("\n");
 }

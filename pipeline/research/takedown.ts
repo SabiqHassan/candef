@@ -10,14 +10,14 @@
  */
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { isMap, isSeq, parse, parseDocument, type YAMLSeq } from "yaml";
+import { isSeq, parse, parseDocument } from "yaml";
 import { z } from "zod";
 import type { Corpus } from "../../src/domain/schema/corpus";
-import { AuthoringError } from "./authoring";
-import { loadResearchCorpus } from "./load";
-import { NOT_A_REVIEWER } from "./review";
+import { AuthoringError, loadValid } from "./authoring";
+import { ownerRecords } from "./records";
+import { editRecords, NOT_A_REVIEWER } from "./review";
 
-export const Takedown = z.object({
+const Takedown = z.object({
   date: z.string(),
   ids: z.array(z.string()).min(1),
   /** Why, in plain words. Never personal details of whoever asked. */
@@ -26,7 +26,7 @@ export const Takedown = z.object({
 });
 export type Takedown = z.infer<typeof Takedown>;
 
-export const TAKEDOWN_FILE = "takedowns.yaml";
+const TAKEDOWN_FILE = "takedowns.yaml";
 
 export function readTakedowns(root: string): Takedown[] {
   const file = join(root, TAKEDOWN_FILE);
@@ -37,18 +37,15 @@ export function readTakedowns(root: string): Takedown[] {
 /** Gate: nothing in the takedown log may be publishable. */
 export function takedownFailures(corpus: Corpus, takedowns: Takedown[]) {
   const logged = new Set(takedowns.flatMap((t) => t.ids));
-  const live = [
-    ...corpus.assertions,
-    ...corpus.rounds,
-    ...corpus.agreements,
-    ...corpus.acquisitions,
-  ].filter((r) => logged.has(r.id) && r.verification === "verified");
-  return live.length
+  const ids = ownerRecords(corpus)
+    .filter(({ record }) => logged.has(record.id) && record.verification === "verified")
+    .map(({ record }) => record.id);
+  return ids.length
     ? [
         {
           gate: "takedown-respected",
           message: "Records in research/takedowns.yaml are publishable again; retract them",
-          ids: live.map((r) => r.id),
+          ids,
         },
       ]
     : [];
@@ -61,35 +58,20 @@ export function retractRecords(
   if (!req.by.trim() || NOT_A_REVIEWER.test(req.by))
     throw new AuthoringError(`"${req.by}" cannot retract records; takedowns are the owner's`);
   const entry = Takedown.parse({ date: req.at, ids: req.ids, reason: req.reason, by: req.by });
-  const loaded = loadResearchCorpus(root);
-  if (!loaded.corpus)
-    throw new AuthoringError("research/ does not validate; run `candef validate`");
-
-  const edits = new Map<string, ReturnType<typeof parseDocument>>();
-  for (const id of req.ids) {
-    const origin = loaded.origins.get(id);
-    const known = [
-      ...loaded.corpus.assertions,
-      ...loaded.corpus.rounds,
-      ...loaded.corpus.agreements,
-      ...loaded.corpus.acquisitions,
-    ].some((r) => r.id === id);
-    if (!origin || !known) throw new AuthoringError(`unknown or unretractable record ${id}`);
-    if (!edits.has(origin.file))
-      edits.set(origin.file, parseDocument(readFileSync(join(root, origin.file), "utf8")));
-    const node = edits.get(origin.file)!.getIn(origin.path, true);
-    if (!isMap(node))
-      throw new AuthoringError(`${origin.file}:${origin.path.join(".")} is not a mapping`);
-    node.set("verification", "retracted");
-  }
-  for (const [file, doc] of edits) writeFileSync(join(root, file), doc.toString());
+  const { corpus, origins } = loadValid(root);
+  const known = new Set(ownerRecords(corpus).map((r) => r.record.id));
+  const targets = req.ids.map((id) => {
+    const origin = known.has(id) && origins.get(id);
+    if (!origin) throw new AuthoringError(`unknown or unretractable record ${id}`);
+    return { origin };
+  });
+  editRecords(root, targets, (node) => node.set("verification", "retracted"));
 
   const logFile = join(root, TAKEDOWN_FILE);
   const log = parseDocument(existsSync(logFile) ? readFileSync(logFile, "utf8") : "[]\n");
   if (!isSeq(log.contents)) throw new AuthoringError(`${TAKEDOWN_FILE} must be a list`);
-  const seq = log.contents as YAMLSeq<unknown>;
-  seq.flow = false;
-  seq.add(log.createNode(entry));
+  log.contents.flow = false;
+  log.add(log.createNode(entry));
   writeFileSync(logFile, log.toString());
   return { retracted: req.ids };
 }

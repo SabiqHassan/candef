@@ -209,13 +209,7 @@ describe("company financing summaries", () => {
     );
     const card = renderToStaticMarkup(
       <MemoryRouter>
-        <CompanyCard
-          org={org}
-          lens="capital"
-          onClose={() => {}}
-          onSelect={() => {}}
-          onFocus={() => {}}
-        />
+        <CompanyCard org={org} onFocus={() => {}} />
       </MemoryRouter>,
     );
     for (const html of [dossier, card]) {

@@ -6,29 +6,11 @@
  * with a per-host pause, and no content is stored. A transient failure (5xx, timeout, network) is
  * recorded as `unknown`, never as `unavailable`: only 404/410 mark a source as gone.
  */
-import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { isMap, parseDocument } from "yaml";
-import { AuthoringError } from "./authoring";
-import { USER_AGENT, robotsAllows } from "./capture";
-import { loadResearchCorpus } from "./load";
+import { AuthoringError, editYaml, loadValid } from "./authoring";
+import { robotsAllows, USER_AGENT } from "./capture";
 
-export type Availability = "ok" | "moved" | "unavailable" | "unknown";
-
-export interface LinkResult {
-  sourceId: string;
-  url: string;
-  availability: Availability;
-  detail: string;
-}
-
-export interface LinkCheckOptions {
-  ids?: string[];
-  fetchImpl?: typeof fetch;
-  /** Minimum pause between two requests to the same host (ms). */
-  perHostDelayMs?: number;
-  now?: Date;
-}
+type Availability = "ok" | "moved" | "unavailable" | "unknown";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -38,15 +20,12 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
  * run labelled 30 of 107 healthy sources "moved".
  */
 export function isCosmeticRedirect(from: string, to: string): boolean {
-  try {
-    const a = new URL(from);
-    const b = new URL(to);
-    const key = (u: URL) =>
-      `${u.hostname.toLowerCase().replace(/^www\./, "")}${u.pathname.replace(/\/+$/, "").toLowerCase()}${u.search}`;
-    return key(a) === key(b);
-  } catch {
-    return false;
-  }
+  if (!URL.canParse(from) || !URL.canParse(to)) return false;
+  const key = (address: string) => {
+    const u = new URL(address);
+    return `${u.hostname.replace(/^www\./, "")}${u.pathname.replace(/\/+$/, "").toLowerCase()}${u.search}`;
+  };
+  return key(from) === key(to);
 }
 
 /**
@@ -54,144 +33,106 @@ export function isCosmeticRedirect(from: string, to: string): boolean {
  * 200 (a "soft 404"; canada.ca does). That is a gone source, not a healthy one.
  */
 export function isErrorPageAddress(address: string): boolean {
-  try {
-    const path = new URL(address).pathname.toLowerCase();
-    return (
-      /\/(404|not-?found|page-?not-?found|error|errors)(\/|\.html?|\.aspx?|\.php)?(\/.*)?$/.test(
-        path,
-      ) && !/\/news\//.test(path)
-    );
-  } catch {
-    return false;
+  if (!URL.canParse(address)) return false;
+  const path = new URL(address).pathname.toLowerCase();
+  return (
+    /\/(404|not-?found|page-?not-?found|error|errors)(\/|\.html?|\.aspx?|\.php)?(\/.*)?$/.test(
+      path,
+    ) && !path.includes("/news/")
+  );
+}
+
+/** Polite requests: robots.txt read once per site, and a pause between two requests to one host. */
+function visitor(perHostDelayMs: number) {
+  const lastHit = new Map<string, number>();
+  const robots = new Map<string, string | null>();
+  const visit = async (url: URL, timeoutMs: number, method = "GET") => {
+    const wait = (lastHit.get(url.host) ?? 0) + perHostDelayMs - Date.now();
+    if (wait > 0) await sleep(wait);
+    lastHit.set(url.host, Date.now());
+    return fetch(url, {
+      method,
+      headers: { "user-agent": USER_AGENT },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  };
+  return {
+    async allowed(url: URL) {
+      if (!robots.has(url.origin)) {
+        const r = await visit(new URL("/robots.txt", url), 15_000);
+        robots.set(url.origin, r.ok ? await r.text() : null);
+      }
+      return robotsAllows(robots.get(url.origin) ?? "", USER_AGENT, url.pathname + url.search);
+    },
+    /** Status and final address only: no content is read. */
+    async status(url: URL, method: "HEAD" | "GET") {
+      const res = await visit(url, 20_000, method);
+      await res.body?.cancel();
+      return res;
+    },
+  };
+}
+
+async function checkLink(
+  url: URL,
+  { allowed, status }: ReturnType<typeof visitor>,
+): Promise<{ availability: Availability; detail: string }> {
+  if (!(await allowed(url)))
+    return { availability: "unknown", detail: "not checked: robots.txt disallows" };
+  const redirected = (r: Response) => r.url !== url.toString();
+  const moved = (r: Response) => !isCosmeticRedirect(url.toString(), r.url);
+  let res = await status(url, "HEAD");
+  if (res.status === 405 || res.status === 501) res = await status(url, "GET");
+  let gone = res.status === 404 || res.status === 410;
+  let note = "";
+  if (res.ok && moved(res) && isErrorPageAddress(res.url)) {
+    // One odd answer proves nothing (canada.ca answered a rapid batch with its error page and
+    // served the same address normally minutes later). Ask again, separately, before judging.
+    const again = await status(url, "GET");
+    gone = again.ok && redirected(again) && isErrorPageAddress(again.url);
+    if (gone) note = " (an error page on a second request too: the source is gone)";
+    else {
+      res = again;
+      if (!res.ok) note = " (first request was redirected to an error page; not confirmed)";
+      gone = res.status === 404 || res.status === 410;
+    }
   }
+  let availability: Availability = "unknown";
+  if (gone) availability = "unavailable";
+  else if (res.ok) availability = moved(res) ? "moved" : "ok";
+  return {
+    availability,
+    detail: `HTTP ${res.status}${redirected(res) ? ` → ${res.url}` : ""}${note}`,
+  };
 }
 
 export async function checkLinks(
   root: string,
-  options: LinkCheckOptions = {},
-): Promise<LinkResult[]> {
-  const loaded = loadResearchCorpus(root);
-  if (!loaded.corpus)
-    throw new AuthoringError("research/ does not validate; run `candef validate`");
-  const doFetch = options.fetchImpl ?? fetch;
-  const delay = options.perHostDelayMs ?? 1500;
-  const now = (options.now ?? new Date()).toISOString();
-  const wanted = options.ids ? new Set(options.ids) : null;
-  const sources = loaded.corpus.sources.filter((s) => !wanted || wanted.has(s.id));
-  if (wanted)
-    for (const id of wanted)
-      if (!sources.some((s) => s.id === id)) throw new AuthoringError(`unknown source ${id}`);
+  options: {
+    ids?: string[];
+    /** Minimum pause between two requests to the same host (ms). */
+    perHostDelayMs?: number;
+    now?: Date;
+  } = {},
+) {
+  const { corpus, origins } = loadValid(root);
+  const { ids, perHostDelayMs = 1500, now = new Date() } = options;
+  const unknown = ids?.find((id) => !corpus.sources.some((s) => s.id === id));
+  if (unknown) throw new AuthoringError(`unknown source ${unknown}`);
 
-  const lastHit = new Map<string, number>();
-  const robotsCache = new Map<string, string | null>();
-  const polite = async (host: string) => {
-    const wait = (lastHit.get(host) ?? 0) + delay - Date.now();
-    if (wait > 0) await sleep(wait);
-    lastHit.set(host, Date.now());
-  };
-  const headers = { "user-agent": USER_AGENT };
-  const results: LinkResult[] = [];
-
-  for (const s of sources) {
-    const url = new URL(s.url);
-    let result: LinkResult;
-    try {
-      if (!robotsCache.has(url.origin)) {
-        await polite(url.host);
-        const r = await doFetch(new URL("/robots.txt", url), {
-          headers,
-          signal: AbortSignal.timeout(15_000),
-        });
-        robotsCache.set(url.origin, r.ok ? await r.text() : null);
-      }
-      const robots = robotsCache.get(url.origin);
-      if (robots && !robotsAllows(robots, USER_AGENT, url.pathname + url.search)) {
-        result = {
-          sourceId: s.id,
-          url: s.url,
-          availability: "unknown",
-          detail: "not checked: robots.txt disallows",
-        };
-      } else {
-        await polite(url.host);
-        let res = await doFetch(url, {
-          method: "HEAD",
-          headers,
-          redirect: "follow",
-          signal: AbortSignal.timeout(20_000),
-        });
-        if (res.status === 405 || res.status === 501) {
-          await polite(url.host);
-          res = await doFetch(url, {
-            headers,
-            redirect: "follow",
-            signal: AbortSignal.timeout(20_000),
-          });
-          await res.body?.cancel();
-        }
-        let redirected = !!res.url && res.url !== url.toString();
-        let cosmetic = redirected && isCosmeticRedirect(s.url, res.url);
-        let softSuspect = res.ok && redirected && !cosmetic && isErrorPageAddress(res.url);
-        let note = "";
-        if (softSuspect) {
-          // One odd answer proves nothing (canada.ca answered a rapid batch with its error page and
-          // served the same address normally minutes later). Ask again, separately, before judging.
-          await polite(url.host);
-          const again = await doFetch(url, {
-            headers,
-            redirect: "follow",
-            signal: AbortSignal.timeout(20_000),
-          });
-          await again.body?.cancel();
-          const stillError =
-            again.ok &&
-            !!again.url &&
-            again.url !== url.toString() &&
-            isErrorPageAddress(again.url);
-          if (stillError) {
-            note = " (an error page on a second request too: the source is gone)";
-          } else {
-            res = again;
-            redirected = !!res.url && res.url !== url.toString();
-            cosmetic = redirected && isCosmeticRedirect(s.url, res.url);
-            softSuspect = false;
-            note = again.ok
-              ? ""
-              : " (first request was redirected to an error page; not confirmed)";
-          }
-        }
-        result = {
-          sourceId: s.id,
-          url: s.url,
-          availability: note.includes("gone")
-            ? "unavailable"
-            : res.ok
-              ? redirected && !cosmetic
-                ? "moved"
-                : "ok"
-              : res.status === 404 || res.status === 410
-                ? "unavailable"
-                : "unknown",
-          detail: `HTTP ${res.status}${redirected ? ` → ${res.url}` : ""}${note}`,
-        };
-      }
-    } catch (e) {
-      result = {
-        sourceId: s.id,
-        url: s.url,
-        availability: "unknown",
-        detail: `request failed: ${(e as Error).message}`,
-      };
-    }
-    results.push(result);
-
-    const origin = loaded.origins.get(s.id)!;
-    const file = join(root, origin.file);
-    const doc = parseDocument(readFileSync(file, "utf8"));
-    if (!isMap(doc.contents)) throw new AuthoringError(`${origin.file} is not a mapping`);
-    doc.set("availability", result.availability);
-    doc.set("lastCheckedAt", now);
-    writeFileSync(file, doc.toString());
+  const web = visitor(perHostDelayMs);
+  const results: { sourceId: string; availability: Availability; detail: string }[] = [];
+  for (const s of corpus.sources) {
+    if (ids && !ids.includes(s.id)) continue;
+    const found = await checkLink(new URL(s.url), web).catch((e: Error) => ({
+      availability: "unknown" as const,
+      detail: `request failed: ${e.message}`,
+    }));
+    results.push({ sourceId: s.id, ...found });
+    editYaml(join(root, origins.get(s.id)!.file), (doc) => {
+      doc.set("availability", found.availability);
+      doc.set("lastCheckedAt", now.toISOString());
+    });
   }
   return results;
 }

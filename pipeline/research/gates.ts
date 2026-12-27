@@ -3,30 +3,12 @@
  * These run in addition to the compiler's own gates (`demo-isolation` etc.).
  */
 import type { Corpus } from "../../src/domain/schema/corpus";
-
-export interface ResearchGateFailure {
-  gate: "no-fixture-data";
-  message: string;
-  ids: string[];
-}
+import { readTakedowns, takedownFailures } from "./takedown";
 
 /** Reviews stamped by the demo sealer; they must never appear in the real corpus. */
-export const FIXTURE_REVIEWER = "demo-fixture";
+const FIXTURE_REVIEWER = "demo-fixture";
 
-export function researchBuildGates(corpus: Corpus): ResearchGateFailure[] {
-  const failures: ResearchGateFailure[] = [];
-  const add = (message: string, ids: string[]) => {
-    if (ids.length) failures.push({ gate: "no-fixture-data", message, ids });
-  };
-  if (corpus.isDemo) add("Corpus is marked demo", ["(corpus)"]);
-  add(
-    "Organizations marked demo",
-    corpus.organizations.filter((o) => o.isDemo).map((o) => o.id),
-  );
-  add(
-    "Sources pointing at fixture URLs",
-    corpus.sources.filter((s) => /example\.invalid/i.test(s.url)).map((s) => s.id),
-  );
+export function researchBuildGates(corpus: Corpus) {
   const reviewed = [
     ...corpus.assertions,
     ...corpus.rounds,
@@ -37,13 +19,30 @@ export function researchBuildGates(corpus: Corpus): ResearchGateFailure[] {
     ...corpus.agreements,
     ...corpus.acquisitions,
   ];
-  add(
-    "Records carrying a fixture review",
-    reviewed.filter((r) => r.review?.by === FIXTURE_REVIEWER).map((r) => r.id),
-  );
-  add(
-    "Records with demo epistemic class",
-    reviewed.filter((r) => r.epistemic === "demo").map((r) => r.id),
-  );
-  return failures;
+  const found: [message: string, records: { id: string }[]][] = [
+    ["Corpus is marked demo", corpus.isDemo ? [{ id: "(corpus)" }] : []],
+    ["Organizations marked demo", corpus.organizations.filter((o) => o.isDemo)],
+    [
+      "Sources pointing at fixture URLs",
+      corpus.sources.filter((s) => /example\.invalid/i.test(s.url)),
+    ],
+    [
+      "Records carrying a fixture review",
+      reviewed.filter((r) => r.review?.by === FIXTURE_REVIEWER),
+    ],
+    ["Records with demo epistemic class", reviewed.filter((r) => r.epistemic === "demo")],
+  ];
+  return found
+    .filter(([, records]) => records.length)
+    .map(([message, records]) => ({
+      gate: "no-fixture-data",
+      message,
+      ids: records.map((r) => r.id),
+    }));
 }
+
+/** Every check of a research folder beyond the compiler's own: fixtures and the takedown log. */
+export const researchGates = (corpus: Corpus, root: string) => [
+  ...researchBuildGates(corpus),
+  ...takedownFailures(corpus, readTakedowns(root)),
+];

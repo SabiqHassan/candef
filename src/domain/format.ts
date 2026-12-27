@@ -1,21 +1,26 @@
 import type { Money } from "./schema/corpus";
 import type { FieldState, MoneyTotal, FinancingSummary } from "./schema/snapshot";
 
-const compact = (currency: string) =>
-  new Intl.NumberFormat("en-CA", {
-    style: "currency",
-    currency,
-    currencyDisplay: "symbol",
-    notation: "compact",
-    maximumFractionDigits: 1,
-  });
+const COMPACT = { notation: "compact", maximumFractionDigits: 1 } as const;
+const plain = new Intl.NumberFormat("en-CA", COMPACT);
+export const compactNumber = (n: number): string => plain.format(n);
+
+// Creating an Intl formatter is slow (about 100 times slower than using one); one per currency.
+const formatters = new Map<string, Intl.NumberFormat>();
+function formatterOf(currency: string): Intl.NumberFormat {
+  const formatter =
+    formatters.get(currency) ??
+    new Intl.NumberFormat("en-CA", { style: "currency", currency, ...COMPACT });
+  formatters.set(currency, formatter);
+  return formatter;
+}
 
 /** Currency-explicit compact money ("CA$12.5M", "US$92M"). Never converts currencies. */
 export function formatAmount(amount: string | number, currency: string): string {
-  const n = typeof amount === "string" ? Number(amount) : amount;
+  const n = Number(amount);
   if (currency === "unknown") return `${compactNumber(n)} (currency not stated)`;
   try {
-    const text = compact(currency).format(n);
+    const text = formatterOf(currency).format(n);
     // en-CA renders CAD as a bare "$"; this product mixes CAD and USD, so CAD is always explicit.
     return currency === "CAD" ? text.replace(/^(-?)\$/, "$1CA$") : text;
   } catch {
@@ -23,40 +28,43 @@ export function formatAmount(amount: string | number, currency: string): string 
   }
 }
 
-export function compactNumber(n: number): string {
-  return new Intl.NumberFormat("en-CA", { notation: "compact", maximumFractionDigits: 1 }).format(
-    n,
-  );
-}
-
 export function formatMoney(m: Money | null): string {
-  if (!m) return "Undisclosed";
-  if (m.disclosure === "not_applicable") return "No monetary value";
-  if (m.disclosure === "undisclosed" || m.amount === null) return "Undisclosed";
+  if (m?.disclosure === "not_applicable") return "No monetary value";
+  if (!m || m.disclosure === "undisclosed" || m.amount === null) return "Undisclosed";
   // A single amount disclosed as a range is its upper bound (e.g. a price with an earn-out).
-  const prefix = m.disclosure === "approximate" ? "≈ " : m.disclosure === "range" ? "up to " : "";
+  const prefix = { approximate: "≈ ", range: "up to ", disclosed: "" }[m.disclosure];
   return prefix + formatAmount(m.amount, m.currency);
 }
 
 export function formatTotals(totals: MoneyTotal[]): string {
-  return totals.map((t) => formatAmount(t.amount, t.currency)).join(" + ");
+  return totals
+    .map((t) => (t.approximate ? "≈ " : "") + formatAmount(t.amount, t.currency))
+    .join(" + ");
 }
 
 /** A missing primary-funding total does not mean the sources withheld every round's amount. */
-export function formatFinancingSummary(
-  financing: Pick<
-    FinancingSummary,
-    "totals" | "roundsKnown" | "roundsWithResolvedAmount" | "roundsWithStatedAmount"
-  >,
-): { headline: string; note: string } {
-  const stated = financing.roundsWithStatedAmount ?? financing.roundsWithResolvedAmount;
-  const coverage = `${stated} of ${financing.roundsKnown} verified rounds state an amount`;
-  if (financing.totals.length) return { headline: formatTotals(financing.totals), note: coverage };
-  if (!stated) return { headline: "Undisclosed", note: coverage };
-  return {
-    headline: "No total",
-    note: `${coverage}. Their proceeds, currency or amount basis do not support a primary funding total`,
-  };
+export function formatFinancingSummary({
+  totals,
+  roundsKnown,
+  roundsWithResolvedAmount,
+  roundsWithStatedAmount: stated = roundsWithResolvedAmount,
+  roundsInTotal = stated,
+}: Omit<FinancingSummary, "latestStage" | "latestRoundDate" | "flags">) {
+  const coverage = `${stated} of ${roundsKnown} verified rounds state an amount`;
+  const reason = "proceeds, currency or amount basis do not support";
+  if (!totals.length)
+    return stated
+      ? {
+          headline: "No total",
+          note: `${coverage}. Their ${reason} a primary funding total`,
+        }
+      : { headline: "Undisclosed", note: coverage };
+  // Without this, a total that leaves rounds out reads as the sum of all of them.
+  const partial =
+    roundsInTotal < stated
+      ? `. The total covers ${roundsInTotal}; the others' ${reason} adding them`
+      : "";
+  return { headline: formatTotals(totals), note: coverage + partial };
 }
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];

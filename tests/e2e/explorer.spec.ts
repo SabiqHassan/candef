@@ -139,7 +139,11 @@ test.describe("explorer", () => {
     const universe = snap.organizations.filter((o) => o.scope === "universe");
     const unresearched = universe.find((o) => o.research.financing?.state === "not_researched")!;
     const noneFound = universe.find(
-      (o) => o.research.financing?.state !== "not_researched" && !o.financing?.roundsKnown,
+      (o) =>
+        o.research.financing?.state !== "not_researched" &&
+        !o.financing?.roundsKnown &&
+        // Reported but unverified rounds are shown as such, not as "None found".
+        !snap.rounds.some((r) => r.companyId === o.id),
     );
     const rowFor = async (name: string) => {
       await page.goto(`/?view=list&q=${encodeURIComponent(name)}`);

@@ -10,251 +10,190 @@
  * and are never printed, logged or placed in an error message.
  */
 import { z } from "zod";
-import { parseKeysFile, resolveKey } from "../pool";
+import { resolveKey } from "../pool";
 import { checkAnswerCitations, searchLeads, type LeadStore } from "./index";
 import { Answer, LEAD_LABEL } from "./schema";
-import { errorText, runTool, toolDefs, type ToolContext, type ToolDef } from "./tools";
+import { errorText, runTool, toolDefs, type ToolDef } from "./tools";
 
 // ---- Model interface -----------------------------------------------------------------------------
 
-export interface ToolCall {
+interface ToolCall {
   id: string;
   name: string;
-  /** Parsed arguments (an object), or undefined when the model's arguments were not valid JSON. */
+  /** Parsed arguments, or undefined with a `parseError` when they were not valid JSON. */
   arguments?: unknown;
-  /** Set when `arguments` could not be parsed. */
   parseError?: string;
 }
 
-export type ChatMessage =
-  | { role: "user"; text: string }
-  | { role: "assistant"; text?: string; toolCalls?: ToolCall[] }
-  | { role: "tool"; callId: string; name: string; content: string };
+export interface CompleteResult {
+  text?: string;
+  toolCalls?: ToolCall[];
+}
 
 export interface CompleteRequest {
   system: string;
-  messages: ChatMessage[];
+  messages: (
+    | { role: "user"; text: string }
+    | ({ role: "assistant" } & CompleteResult)
+    | { role: "tool"; callId: string; name: string; content: string }
+  )[];
   tools: ToolDef[];
   maxOutputTokens: number;
 }
-export type CompleteResult = { text: string } | { toolCalls: ToolCall[]; text?: string };
 
 export interface ChatModel {
-  readonly id: string;
   complete(req: CompleteRequest): Promise<CompleteResult>;
 }
 
 // ---- Keys and errors -----------------------------------------------------------------------------
 
 export class NoKeyError extends Error {
-  constructor(readonly keyEnv: string) {
+  constructor(keyEnv: string) {
     super(
       `No API key found for ${keyEnv}. Set it once in your own terminal (setx ${keyEnv} "<key>") or add a line ${keyEnv}=<key> to research-cache/grant-ask/keys.env, then run again. See docs/LEADS_SEARCH.md.`,
     );
   }
 }
 
-/** Replace every occurrence of a secret in a message. */
-export function redact(text: string, secrets: (string | undefined)[]): string {
-  let out = text;
-  for (const s of secrets) if (s && s.length >= 4) out = out.split(s).join("[key]");
-  return out;
-}
-
 /** Provider replies are untyped JSON; fields are read defensively and every result is validated. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Json = any;
 
-export type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
-
-interface AdapterBase {
+interface AdapterOptions {
   keyEnv: string;
   model: string;
-  fetch?: FetchLike;
+  baseUrl?: string;
   /** Entries of keys.env, already parsed. */
   keysFile?: Record<string, string>;
-  /** Looks a key up; defaults to the environment, keys.env and the Windows user environment. */
-  resolve?: (name: string, keysFile: Record<string, string>) => string | undefined;
 }
 
-function keyFor(a: AdapterBase): string {
-  const k = (a.resolve ?? resolveKey)(a.keyEnv, a.keysFile ?? {});
-  if (!k) throw new NoKeyError(a.keyEnv);
-  return k;
-}
-
-function parseArgs(raw: unknown): Pick<ToolCall, "arguments" | "parseError"> {
-  if (raw === undefined || raw === null || raw === "") return { arguments: {} };
-  if (typeof raw === "object") return { arguments: raw };
-  try {
-    return { arguments: JSON.parse(String(raw)) };
-  } catch {
-    return { parseError: "the arguments were not valid JSON" };
-  }
-}
-
+/** Posts to a provider with its key; the key is stripped from every error. */
 async function post(
-  a: AdapterBase,
-  url: string,
-  headers: Record<string, string>,
+  { keyEnv, baseUrl, keysFile = {} }: AdapterOptions,
+  [defaultUrl, path]: [string, string],
+  headers: (key: string) => Record<string, string>,
   body: unknown,
-  secret: string,
-): Promise<Record<string, Json>> {
-  let res: Response;
-  try {
-    res = await (a.fetch ?? fetch)(url, {
-      method: "POST",
-      headers: { "content-type": "application/json", ...headers },
-      body: JSON.stringify(body),
-    });
-  } catch (e) {
-    throw new Error(redact(`request to the model provider failed: ${errorText(e)}`, [secret]));
-  }
+): Promise<Json> {
+  const key = resolveKey(keyEnv, keysFile);
+  if (!key) throw new NoKeyError(keyEnv);
+  const fail = (message: string) => {
+    throw new Error(message.replaceAll(key, "[key]"));
+  };
+  const res = await fetch((baseUrl ?? defaultUrl).replace(/\/$/, "") + path, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...headers(key) },
+    body: JSON.stringify(body),
+  }).catch((e) => fail(`request to the model provider failed: ${errorText(e)}`));
   const text = await res.text();
-  if (!res.ok)
-    throw new Error(
-      redact(
-        `model provider answered HTTP ${res.status}: ${text.slice(0, 200).replace(/\s+/g, " ")}`,
-        [secret],
-      ),
-    );
+  const start = text.slice(0, 200).replace(/\s+/g, " ");
+  if (!res.ok) fail(`model provider answered HTTP ${res.status}: ${start}`);
   try {
-    return JSON.parse(text) as Record<string, Json>;
+    return JSON.parse(text);
   } catch {
-    throw new Error("model provider returned a reply that is not JSON");
+    return fail("model provider returned a reply that is not JSON");
   }
 }
 
 // ---- Adapters ------------------------------------------------------------------------------------
 
-/** Any OpenAI-compatible chat/completions API with tool calling (OpenAI, Groq, many hosts). */
-export function openaiCompatible(
-  opts: AdapterBase & { baseUrl: string; extraBody?: Record<string, unknown> },
-): ChatModel {
-  return {
-    id: `openai-compatible:${opts.model}`,
-    async complete(req) {
-      const key = keyFor(opts);
-      const messages: unknown[] = [{ role: "system", content: req.system }];
-      for (const m of req.messages) {
-        if (m.role === "user") messages.push({ role: "user", content: m.text });
-        else if (m.role === "tool")
-          messages.push({ role: "tool", tool_call_id: m.callId, content: m.content });
-        else
-          messages.push({
-            role: "assistant",
-            content: m.text ?? null,
-            ...(m.toolCalls?.length
-              ? {
-                  tool_calls: m.toolCalls.map((c) => ({
-                    id: c.id,
-                    type: "function",
-                    function: { name: c.name, arguments: JSON.stringify(c.arguments ?? {}) },
-                  })),
-                }
-              : {}),
-          });
-      }
-      const body = {
-        model: opts.model,
-        messages,
-        max_tokens: req.maxOutputTokens,
-        ...(req.tools.length
-          ? {
-              tools: req.tools.map((t) => ({
-                type: "function",
-                function: { name: t.name, description: t.description, parameters: t.parameters },
-              })),
-            }
-          : {}),
-        ...opts.extraBody,
-      };
-      const json = await post(
-        opts,
-        `${opts.baseUrl.replace(/\/$/, "")}/chat/completions`,
-        { authorization: `Bearer ${key}` },
-        body,
-        key,
-      );
-      const msg = json.choices?.[0]?.message;
-      if (!msg) throw new Error("model provider reply had no message");
-      const calls: ToolCall[] = (msg.tool_calls ?? []).map((c: Json, i: number) => ({
-        id: String(c.id ?? `call_${i}`),
-        name: String(c.function?.name ?? ""),
-        ...parseArgs(c.function?.arguments),
-      }));
-      return calls.length
-        ? { toolCalls: calls, text: msg.content ?? undefined }
-        : { text: typeof msg.content === "string" ? msg.content : "" };
-    },
-  };
+/** One tool call of a reply; OpenAI sends the arguments as JSON text, Anthropic as an object. */
+function toolCall(id: Json, i: number, name: Json, args: Json): ToolCall {
+  const call = { id: String(id ?? `call_${i}`), name: String(name ?? "") };
+  if (typeof args !== "string") return { ...call, arguments: args ?? {} };
+  try {
+    return { ...call, arguments: JSON.parse(args || "{}") };
+  } catch {
+    return { ...call, parseError: "the arguments were not valid JSON" };
+  }
 }
 
+/** The tools of a request; a request without tools must not carry an empty list. */
+const toolList = <T>(tools: ToolDef[], shape: (t: ToolDef) => T): T[] | undefined =>
+  tools.length ? tools.map(shape) : undefined;
+
+/** Any OpenAI-compatible chat/completions API with tool calling (OpenAI, Groq, many hosts). */
+export const openaiCompatible = (opts: AdapterOptions): ChatModel => ({
+  async complete(req) {
+    const history = req.messages.map((m) => {
+      if (m.role === "user") return { role: "user", content: m.text };
+      if (m.role === "tool") return { role: "tool", tool_call_id: m.callId, content: m.content };
+      const calls = m.toolCalls?.map((c) => ({
+        id: c.id,
+        type: "function",
+        function: { name: c.name, arguments: JSON.stringify(c.arguments ?? {}) },
+      }));
+      return { role: "assistant", content: m.text ?? null, tool_calls: calls };
+    });
+    const reply = await post(
+      opts,
+      ["https://api.openai.com/v1", "/chat/completions"],
+      (key) => ({ authorization: `Bearer ${key}` }),
+      {
+        model: opts.model,
+        messages: [{ role: "system", content: req.system }, ...history],
+        max_tokens: req.maxOutputTokens,
+        tools: toolList(req.tools, (t) => ({ type: "function", function: t })),
+      },
+    );
+    const msg = reply.choices?.[0]?.message;
+    if (!msg) throw new Error("model provider reply had no message");
+    const calls = (msg.tool_calls ?? []).map((c: Json, i: number) =>
+      toolCall(c.id, i, c.function?.name, c.function?.arguments),
+    );
+    if (calls.length) return { toolCalls: calls, text: msg.content ?? undefined };
+    return { text: typeof msg.content === "string" ? msg.content : "" };
+  },
+});
+
 /** Anthropic Messages API with tools. */
-export function anthropic(opts: AdapterBase & { baseUrl?: string }): ChatModel {
-  return {
-    id: `anthropic:${opts.model}`,
-    async complete(req) {
-      const key = keyFor(opts);
-      const messages: { role: "user" | "assistant"; content: unknown[] }[] = [];
-      const push = (role: "user" | "assistant", block: unknown) => {
-        const last = messages.at(-1);
-        if (last && last.role === role) last.content.push(block);
-        else messages.push({ role, content: [block] });
-      };
-      for (const m of req.messages) {
-        if (m.role === "user") push("user", { type: "text", text: m.text });
-        else if (m.role === "tool")
-          push("user", { type: "tool_result", tool_use_id: m.callId, content: m.content });
-        else {
-          if (m.text) push("assistant", { type: "text", text: m.text });
-          for (const c of m.toolCalls ?? [])
-            push("assistant", {
-              type: "tool_use",
-              id: c.id,
-              name: c.name,
-              input: c.arguments ?? {},
-            });
-        }
-      }
-      const body = {
+export const anthropic = (opts: AdapterOptions): ChatModel => ({
+  async complete(req) {
+    const messages: { role: "user" | "assistant"; content: unknown[] }[] = [];
+    for (const m of req.messages) {
+      const role = m.role === "assistant" ? "assistant" : "user";
+      const calls = m.role === "assistant" ? (m.toolCalls ?? []) : [];
+      const content = [
+        ...(m.role === "tool"
+          ? [{ type: "tool_result", tool_use_id: m.callId, content: m.content }]
+          : []),
+        ...(m.role !== "tool" && m.text ? [{ type: "text", text: m.text }] : []),
+        ...calls.map(({ id, name, arguments: input = {} }) => ({
+          type: "tool_use",
+          id,
+          name,
+          input,
+        })),
+      ];
+      // The provider refuses a message without content (a model may have answered with nothing).
+      if (!content.length) continue;
+      const last = messages.at(-1);
+      // All tool results of one turn go back in a single user message.
+      if (last?.role === role) last.content.push(...content);
+      else messages.push({ role, content });
+    }
+    const reply = await post(
+      opts,
+      ["https://api.anthropic.com", "/v1/messages"],
+      (key) => ({ "x-api-key": key, "anthropic-version": "2023-06-01" }),
+      {
         model: opts.model,
         max_tokens: req.maxOutputTokens,
         system: req.system,
         messages,
-        ...(req.tools.length
-          ? {
-              tools: req.tools.map((t) => ({
-                name: t.name,
-                description: t.description,
-                input_schema: t.parameters,
-              })),
-            }
-          : {}),
-      };
-      const json = await post(
-        opts,
-        `${(opts.baseUrl ?? "https://api.anthropic.com").replace(/\/$/, "")}/v1/messages`,
-        { "x-api-key": key, "anthropic-version": "2023-06-01" },
-        body,
-        key,
-      );
-      const blocks: Json[] = Array.isArray(json.content) ? json.content : [];
-      const text = blocks
-        .filter((b) => b.type === "text")
-        .map((b) => String(b.text ?? ""))
-        .join("");
-      const calls: ToolCall[] = blocks
-        .filter((b) => b.type === "tool_use")
-        .map((b, i) => ({
-          id: String(b.id ?? `call_${i}`),
-          name: String(b.name ?? ""),
-          ...parseArgs(b.input),
-        }));
-      return calls.length ? { toolCalls: calls, text: text || undefined } : { text };
-    },
-  };
-}
+        tools: toolList(req.tools, ({ parameters, ...t }) => ({ ...t, input_schema: parameters })),
+      },
+    );
+    const blocks: Json[] = Array.isArray(reply.content) ? reply.content : [];
+    const text = blocks
+      .filter((b) => b.type === "text")
+      .map((b) => String(b.text ?? ""))
+      .join("");
+    const calls = blocks
+      .filter((b) => b.type === "tool_use")
+      .map((b, i) => toolCall(b.id, i, b.name, b.input));
+    return calls.length ? { toolCalls: calls, text: text || undefined } : { text };
+  },
+});
 
 // ---- Config --------------------------------------------------------------------------------------
 
@@ -276,32 +215,10 @@ export const SearchProviders = z.object({
     )
     .min(1),
 });
-export type SearchProviders = z.infer<typeof SearchProviders>;
-
-export function modelFromConfig(
-  cfg: SearchProviders,
-  name: string | undefined,
-  keysText: string,
-  fetchImpl?: FetchLike,
-): { model: ChatModel; maxOutputTokens?: number } {
-  const p = cfg.providers.find((x) => x.name === (name ?? cfg.default ?? cfg.providers[0]!.name));
-  if (!p) throw new Error(`no provider named ${name} in the config`);
-  const base = {
-    keyEnv: p.keyEnv,
-    model: p.model,
-    keysFile: parseKeysFile(keysText),
-    fetch: fetchImpl,
-  };
-  const model =
-    p.kind === "anthropic"
-      ? anthropic({ ...base, baseUrl: p.baseUrl })
-      : openaiCompatible({ ...base, baseUrl: p.baseUrl ?? "https://api.openai.com/v1" });
-  return { model, maxOutputTokens: p.maxOutputTokens };
-}
 
 // ---- The loop ------------------------------------------------------------------------------------
 
-export const AGENT_SYSTEM = `You answer questions about companies in Canadian federal grants and contracts data, using ONLY the tools search_leads, get_company and web_lookup.
+const AGENT_SYSTEM = `You answer questions about companies in Canadian federal grants and contracts data, using ONLY the tools search_leads, get_company and web_lookup.
 
 Rules:
 - Use only what the tools return. Do not use outside knowledge of any company.
@@ -316,7 +233,7 @@ Rules:
  * Standing guidance sent with every request, after AGENT_SYSTEM. It teaches the model how a user's plain
  * words map onto search_leads filters. It adds no facts and relaxes none of the rules above.
  */
-export const AGENT_GUIDE = `How to turn a request into searches:
+const AGENT_GUIDE = `How to turn a request into searches:
 - Read the user's words literally, then pick filters: topic words -> "tags" (and "text" for specific words); a place -> "provinces" (two-letter codes, or atlantic, prairies, territories); a program such as IDEaS, DIANA, RDII, SADI or IRAP -> "programmes"; a department such as National Defence or the Canadian Space Agency -> "departments"; a money limit -> "maxTotalValue".
 - Tags (use only these): uas_drones, space, cyber, robotics_autonomy, aerospace_aviation, maritime_naval, land_vehicles, weapons_munitions, sensors_optics_radar, comms_electronics, ai_software, simulation_training, cbrn_medical, energy_power, materials_manufacturing, security_services. "Drone", "UAS", "UAV", "uncrewed" -> uas_drones. "Satellite", "launch", "orbit" -> space.
 - "First-time grant recipient", "first grant", "new to government funding" -> firstTimeGrantRecipient: true.
@@ -334,52 +251,20 @@ Answer size and format (the answer must always be complete, valid JSON):
 - Be honest and plain: say what the data shows, what it cannot show, and never overstate. A grant or contract is not proof of a product, a customer, an investment or an endorsement.
 Style of the answer: "summary" is two or three plain sentences with the count, the filters used and the main caveat. "whyMatched" is one sentence per company naming the programme, department or tag that matched. Put amounts in Canadian dollars exactly as the rows state them. Never claim a company is verified, eligible or recommended.`;
 
-export interface AgentLimits {
-  /** Model turns that call tools. */
-  maxToolSteps: number;
-  /** All model requests for one question, repairs included. */
-  maxRequests: number;
-  maxOutputTokens: number;
-  /** Characters of one tool result sent back to the model. */
-  maxToolResultChars: number;
-}
-export const DEFAULT_LIMITS: AgentLimits = {
-  maxToolSteps: 8,
-  maxRequests: 12,
-  maxOutputTokens: 4000,
-  maxToolResultChars: 24_000,
-};
-
-export interface AgentResult {
-  answer: Answer;
-  /** "model": the model's answer passed the checks. "fallback": plain search result. */
-  source: "model" | "fallback";
-  requests: number;
-  toolSteps: number;
-  note?: string;
-}
+/** Model turns that call tools. */
+const MAX_TOOL_STEPS = 8;
+/** Characters of one tool result sent back to the model. */
+const MAX_TOOL_RESULT_CHARS = 24_000;
 
 /** Cut a search result down to a size the model can read, dropping the lowest-ranked cards. */
 export function fitResult(value: unknown, maxChars: number): string {
   let text = JSON.stringify(value);
-  if (text.length <= maxChars) return text;
-  const v = value as { total?: number; cards?: unknown[] };
-  if (Array.isArray(v?.cards)) {
-    let cards = v.cards;
-    while (cards.length > 1 && JSON.stringify({ ...v, cards, truncated: true }).length > maxChars)
-      cards = cards.slice(0, Math.max(1, Math.floor(cards.length * 0.7)));
-    text = JSON.stringify({ ...v, cards, truncated: true });
+  let cards = (value as { cards?: unknown[] }).cards ?? [];
+  while (text.length > maxChars && cards.length > 1) {
+    cards = cards.slice(0, Math.floor(cards.length * 0.7));
+    text = JSON.stringify({ ...(value as object), cards, truncated: true });
   }
-  return text.length > maxChars ? text.slice(0, maxChars) : text;
-}
-
-function extractJson(text: string): unknown {
-  const fenced = /```(?:json)?\s*([\s\S]*?)```/.exec(text);
-  const body = (fenced ? fenced[1]! : text).trim();
-  const start = body.indexOf("{");
-  const end = body.lastIndexOf("}");
-  if (start < 0 || end <= start) throw new Error("no JSON object in the final message");
-  return JSON.parse(body.slice(start, end + 1));
+  return text.slice(0, maxChars);
 }
 
 async function plainFallback(store: LeadStore, question: string, why: string): Promise<Answer> {
@@ -387,155 +272,102 @@ async function plainFallback(store: LeadStore, question: string, why: string): P
   return {
     question,
     summary: `The model's answer could not be used (${why}). These are the top plain keyword-search results for the question, tier A.`,
-    leads: r.cards.map((c) => ({
-      key: c.key,
-      name: c.name,
-      tier: c.tier,
-      whyMatched: `Keyword match on: ${[...new Set(c.matchedOn.flatMap((m) => m.terms))].slice(0, 6).join(", ") || "tier A listing"}`,
-      claims: c.claims,
-      unknowns: c.unknowns,
-    })),
+    leads: r.cards.map(({ key, name, tier, claims, unknowns, matchedOn }) => {
+      const terms = [...new Set(matchedOn.flatMap((m) => m.terms))].slice(0, 6).join(", ");
+      const whyMatched = `Keyword match on: ${terms || "tier A listing"}`;
+      return { key, name, tier, whyMatched, claims, unknowns };
+    }),
     searchesRun: [JSON.stringify({ text: question, tiers: ["A"], limit: 10 })],
     notes: [`${r.total} tier A companies matched the plain search; showing ${r.cards.length}.`],
     label: LEAD_LABEL,
   };
 }
 
-/** Web pages the model may cite: only those a tool returned. */
-function allowedWeb(results: unknown[]): Set<string> {
-  const urls = new Set<string>();
-  for (const r of results) {
-    const pages = (r as { pages?: { url?: string }[] } | null)?.pages;
-    if (Array.isArray(pages)) for (const p of pages) if (p?.url) urls.add(p.url);
-  }
-  return urls;
-}
-
-async function validateFinal(
-  text: string,
-  store: LeadStore,
-  webAllowed: Set<string>,
-): Promise<{ ok: true; answer: Answer } | { ok: false; why: string }> {
+/** The model's final message as an answer whose citations hold, or the reason it is not one. */
+async function checkedAnswer(text: string, store: LeadStore): Promise<Answer | string> {
+  const body = /```(?:json)?\s*([\s\S]*?)```/.exec(text)?.[1] ?? text;
+  const json = /\{[\s\S]*\}/.exec(body)?.[0];
+  if (!json) return "no JSON object in the final message";
   let raw: unknown;
   try {
-    raw = extractJson(text);
+    raw = JSON.parse(json);
   } catch (e) {
-    return { ok: false, why: errorText(e) };
+    return errorText(e);
   }
-  const parsed = Answer.safeParse(raw);
-  if (!parsed.success)
-    return { ok: false, why: `not a valid Answer: ${z.prettifyError(parsed.error).slice(0, 400)}` };
-  const problems = await checkAnswerCitations(store, parsed.data);
-  for (const l of parsed.data.leads)
-    for (const c of l.claims)
-      for (const s of c.sources)
-        if (s.kind === "web" && !webAllowed.has(s.url))
-          problems.push(`${l.name}: web source ${s.url} was not returned by any tool`);
-  if (problems.length)
-    return { ok: false, why: `citation problems: ${problems.slice(0, 4).join("; ")}` };
-  return { ok: true, answer: parsed.data };
+  const { data: answer, error } = Answer.safeParse(raw);
+  if (error) return `not a valid Answer: ${z.prettifyError(error).slice(0, 400)}`;
+  const problems = await checkAnswerCitations(store, answer);
+  // The web lookup slot returns no page yet, so any web source is made up.
+  for (const l of answer.leads)
+    for (const s of l.claims.flatMap((c) => c.sources))
+      if (s.kind === "web")
+        problems.push(`${l.name}: web source ${s.url} was not returned by any tool`);
+  return problems.length ? `citation problems: ${problems.slice(0, 4).join("; ")}` : answer;
 }
 
+/** Asks the model until it answers: at most MAX_TOOL_STEPS turns with tools and one repair. */
 export async function runAgent(opts: {
   model: ChatModel;
   question: string;
   store: LeadStore;
-  limits?: Partial<AgentLimits>;
-  web?: ToolContext["web"];
-  /** Secrets to strip from anything reported back (the key itself is never passed in here). */
+  maxOutputTokens?: number;
   log?: (line: string) => void;
-}): Promise<AgentResult> {
-  const lim = { ...DEFAULT_LIMITS, ...opts.limits };
-  const ctx: ToolContext = { store: opts.store, web: opts.web, maxSearchLimit: 15 };
-  const tools = toolDefs();
-  const messages: ChatMessage[] = [{ role: "user", text: opts.question }];
-  const toolResults: unknown[] = [];
-  let requests = 0;
-  let toolSteps = 0;
+}) {
+  const { model, question, store, maxOutputTokens = 4000 } = opts;
+  const messages: CompleteRequest["messages"] = [{ role: "user", text: question }];
+  const counts = { requests: 0, toolSteps: 0 };
   let repaired = false;
-  const log = opts.log ?? (() => {});
-
-  const fail = async (why: string): Promise<AgentResult> => ({
-    answer: await plainFallback(opts.store, opts.question, why),
-    source: "fallback",
-    requests,
-    toolSteps,
-    note: why,
+  /** The plain search result, with the reason the model's answer is not used. */
+  const fallback = async (note: string) => ({
+    answer: await plainFallback(store, question, note),
+    source: "fallback" as const,
+    note,
+    ...counts,
   });
 
-  while (requests < lim.maxRequests) {
-    const noMoreTools = toolSteps >= lim.maxToolSteps;
-    requests++;
-    let res: CompleteResult;
+  for (;;) {
+    const mayCallTools = counts.toolSteps < MAX_TOOL_STEPS;
+    counts.requests++;
+    let reply: CompleteResult;
     try {
-      res = await opts.model.complete({
-        system: `${AGENT_SYSTEM}
-
-${AGENT_GUIDE}`,
+      reply = await model.complete({
+        system: `${AGENT_SYSTEM}\n\n${AGENT_GUIDE}`,
         messages,
-        tools: noMoreTools ? [] : tools,
-        maxOutputTokens: lim.maxOutputTokens,
+        tools: mayCallTools ? toolDefs() : [],
+        maxOutputTokens,
       });
     } catch (e) {
       if (e instanceof NoKeyError) throw e;
-      return fail(errorText(e));
+      return fallback(errorText(e));
     }
+    const { toolCalls = [], text = "" } = reply;
+    if (toolCalls.length && !mayCallTools)
+      return fallback(`the model kept calling tools after ${MAX_TOOL_STEPS} steps`);
+    messages.push({ role: "assistant", ...reply });
 
-    if ("toolCalls" in res && res.toolCalls.length) {
-      if (noMoreTools) return fail(`the model kept calling tools after ${lim.maxToolSteps} steps`);
-      toolSteps++;
-      messages.push({ role: "assistant", text: res.text, toolCalls: res.toolCalls });
-      for (const call of res.toolCalls) {
-        let content: string;
-        if (call.parseError)
-          content = JSON.stringify({ error: `${call.parseError}; send valid JSON arguments` });
-        else {
-          const out = await runTool(ctx, call.name, call.arguments);
-          if (out.ok) {
-            toolResults.push(out.result);
-            content = fitResult(out.result, lim.maxToolResultChars);
-          } else content = JSON.stringify({ error: out.error });
-        }
-        log(`tool ${call.name}`);
-        messages.push({ role: "tool", callId: call.id, name: call.name, content });
+    if (toolCalls.length) {
+      counts.toolSteps++;
+      for (const { id: callId, name, arguments: args, parseError } of toolCalls) {
+        const out = parseError
+          ? { ok: false as const, error: `${parseError}; send valid JSON arguments` }
+          : await runTool(store, name, args, 15);
+        const content = out.ok
+          ? fitResult(out.result, MAX_TOOL_RESULT_CHARS)
+          : JSON.stringify({ error: out.error });
+        opts.log?.(`tool ${name}`);
+        messages.push({ role: "tool", callId, name, content });
       }
       continue;
     }
 
-    const text = ("text" in res ? res.text : "") ?? "";
-    const v = await validateFinal(text, opts.store, allowedWeb(toolResults));
-    if (v.ok) return { answer: v.answer, source: "model", requests, toolSteps };
-    if (!repaired && requests < lim.maxRequests) {
-      repaired = true;
-      messages.push({ role: "assistant", text });
-      messages.push({
-        role: "user",
-        text: `Your final message was not accepted: ${v.why}. Reply again with ONE corrected JSON object only, copying sources exactly from the tool results.`,
-      });
-      continue;
-    }
-    return fail(v.why);
-  }
-  return fail(`the request cap of ${lim.maxRequests} was reached`);
-}
-
-// ---- Test double ---------------------------------------------------------------------------------
-
-/** A scripted model for tests: replies come from a list or a function; nothing leaves the process. */
-export class FakeChatModel implements ChatModel {
-  readonly id = "fake";
-  readonly requests: CompleteRequest[] = [];
-  private i = 0;
-  constructor(
-    private readonly script:
-      CompleteResult[] | ((req: CompleteRequest, n: number) => CompleteResult),
-  ) {}
-  async complete(req: CompleteRequest): Promise<CompleteResult> {
-    this.requests.push(structuredClone(req));
-    const n = this.i++;
-    if (typeof this.script === "function") return this.script(req, n);
-    const r = this.script[Math.min(n, this.script.length - 1)];
-    if (!r) throw new Error("fake model has no reply");
-    return r;
+    const answer = await checkedAnswer(text, store);
+    if (typeof answer !== "string")
+      return { answer, source: "model" as const, note: undefined, ...counts };
+    if (repaired) return fallback(answer);
+    repaired = true;
+    messages.push({
+      role: "user",
+      text: `Your final message was not accepted: ${answer}. Reply again with ONE corrected JSON object only, copying sources exactly from the tool results.`,
+    });
   }
 }

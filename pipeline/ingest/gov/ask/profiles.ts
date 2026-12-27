@@ -6,88 +6,153 @@
  *
  * Identity (the project's rule): grant rows group by business number root, else by normalized name
  * and postal area; a contract attaches to a grant company only by exact normalized name plus the
- * same three-character postal area. A contract whose name and area fit more than one company is left
- * unlinked and counted as ambiguous; a contract that fits no grant company starts a contract-only
- * profile. Amendments are collapsed to the latest row of each agreement.
+ * same three-character postal area, and to the one with a business number when several fit. A
+ * contract that fits no grant company, or several equally well (counted as ambiguous), goes to a
+ * contract-only profile.
+ *
+ * Both files repeat an agreement each time it is amended, with its new total. Only the newest row of
+ * each counts. A contract is one department's procurement number, across every vendor spelling and
+ * postal code, so it is never counted in two profiles.
  *
  * Leads only: nothing here writes under research/.
  */
+import type { LeadLine } from "../../../../src/domain/leads/search";
 import { businessNumberRoot, nameKey, postalFsa } from "../../../research/names";
 
-export interface ProfileLine {
-  kind: "grant" | "contract";
-  date: string;
-  department: string;
-  ownerOrg: string;
-  programme: string;
-  title: string;
-  description: string;
-  value: number;
-  ref: string;
-}
-
-export interface CompanyProfile {
-  key: string;
-  name: string;
-  otherNames: string[];
-  businessNumber: string | null;
-  cities: string[];
-  provinces: string[];
-  areas: string[];
-  grantCount: number;
-  contractCount: number;
-  grantValue: number;
-  contractValue: number;
-  /** Total of all National Defence contract rows, before any line cap. */
-  dndContractValue: number;
-  firstDate: string | null;
-  lastDate: string | null;
-  /** The most informative lines (defence rows first, then newest), at most `maxLines`. */
-  lines: ProfileLine[];
-}
-
-export interface ProfileStats {
-  grantRows: number;
-  skippedNotCompany: number;
-  contractRows: number;
-  contractsLinked: number;
-  contractsAmbiguous: number;
-  contractOnlyCompanies: number;
-}
-
-export const DEFENCE_PROGRAMME =
+/** Lines kept per company: defence rows first, then the newest. */
+const MAX_LINES = 12;
+const DEFENCE_PROGRAMME =
   /defen[cs]e|ideas\b|diana|\brdii\b|strategic aerospace|\bsadi\b|space|aerospace/i;
+/** National Defence and the Canadian Space Agency. */
 export const DEFENCE_DEPARTMENTS = new Set(["dnd-mdn", "csa-asc"]);
 
+type Row = Record<string, string | undefined>;
+const text = (s: string | undefined) => (s ?? "").trim();
+/** The English half of a bilingual "English | French" cell. */
 const first = (s: string | undefined) => (s ?? "").split("|")[0]!.trim();
-const num = (s: string | undefined) => {
-  const n = Number((s ?? "").replace(/[^0-9.-]/g, ""));
-  return Number.isFinite(n) ? n : 0;
-};
+const num = (s: string | undefined) => Number((s ?? "").replace(/[^0-9.-]/g, "")) || 0;
 
-/** Sort weight: defence-related rows first, then the newest. */
-export function linePriority(l: ProfileLine): number {
-  const defence =
-    DEFENCE_DEPARTMENTS.has(l.ownerOrg) || DEFENCE_PROGRAMME.test(`${l.programme} ${l.title}`);
-  return (defence ? 1_000_000_000 : 0) + (Date.parse(l.date || "1970-01-01") || 0) / 1000;
+const toLine = (
+  kind: LeadLine["kind"],
+  r: Row,
+  date: string | undefined,
+  value: string | undefined,
+  ref: string,
+): LeadLine => ({
+  kind,
+  date: date ?? "",
+  department: first(r.owner_org_title),
+  ownerOrg: text(r.owner_org),
+  programme: first(r.prog_name_en),
+  title: text(r.agreement_title_en),
+  description: text(r.description_en),
+  value: num(value),
+  ref,
+});
+
+function mostInformative(lines: LeadLine[]): LeadLine[] {
+  const weight = (l: LeadLine) => {
+    const defence =
+      DEFENCE_DEPARTMENTS.has(l.ownerOrg) || DEFENCE_PROGRAMME.test(`${l.programme} ${l.title}`);
+    return (defence ? 1_000_000_000 : 0) + (Date.parse(l.date) || 0) / 1000;
+  };
+  return lines
+    .map((l) => ({ l, weight: weight(l) }))
+    .sort((x, y) => y.weight - x.weight)
+    .slice(0, MAX_LINES)
+    .map(({ l }) => l);
 }
 
-interface Acc {
-  key: string;
-  names: Set<string>;
-  bn: string | null;
-  cities: Set<string>;
-  provinces: Set<string>;
-  areas: Set<string>;
-  grantRows: ProfileLine[];
-  contractLines: ProfileLine[];
-  contractCount: number;
-  contractValue: number;
-  dndContractValue: number;
+/** One contract, as its newest row states it. */
+interface Contract {
+  /** Sorts rows from the first disclosure to the newest amendment. */
+  order: string;
+  line: LeadLine;
+  firstDate: string;
+  lastDate: string;
+  /** The newest vendor, and the profile that fits it best. */
+  vendor: string;
+  names: string[];
+  area: string;
+  profile: string;
+  fit: "grant company" | "name and area" | "name only";
+}
+const FIT = { "grant company": 2, "name and area": 1, "name only": 0 };
+
+const newCompany = (key: string) => ({
+  key,
+  names: new Set<string>(),
+  businessNumber: null as string | null,
+  cities: new Set<string>(),
+  provinces: new Set<string>(),
+  areas: new Set<string>(),
+  /** The latest amendment of each agreement. */
+  grants: new Map<string, LeadLine>(),
+  contracts: [] as Contract[],
+});
+type Company = ReturnType<typeof newCompany>;
+
+const sum = (lines: { value: number }[]) => lines.reduce((s, l) => s + l.value, 0);
+
+function toProfile(c: Company) {
+  const grants = [...c.grants.values()];
+  const contracts = c.contracts.map((held) => held.line);
+  const dates = [
+    ...grants.map((l) => l.date),
+    ...c.contracts.flatMap((held) => [held.firstDate, held.lastDate]),
+  ]
+    .filter(Boolean)
+    .sort();
+  const names = [...c.names].sort((x, y) => x.length - y.length);
+  return {
+    key: c.key,
+    name: names[0]!,
+    otherNames: names.slice(1, 4),
+    businessNumber: c.businessNumber,
+    cities: [...c.cities].slice(0, 3),
+    provinces: [...c.provinces].slice(0, 2),
+    areas: [...c.areas].slice(0, 3),
+    grantCount: grants.length,
+    contractCount: contracts.length,
+    grantValue: Math.round(sum(grants)),
+    contractValue: Math.round(sum(contracts)),
+    /** Total of all National Defence contracts, before any line cap. */
+    dndContractValue: Math.round(sum(contracts.filter((l) => l.ownerOrg === "dnd-mdn"))),
+    firstDate: dates[0] ?? null,
+    lastDate: dates.at(-1) ?? null,
+    lines: mostInformative([...grants, ...contracts]),
+  };
+}
+export type CompanyProfile = ReturnType<typeof toProfile>;
+
+/** Counts, totals and dates of a company whose rows are all given (demo and test companies). */
+export function rowTotals(lines: Pick<LeadLine, "kind" | "date" | "ownerOrg" | "value">[]) {
+  const grants = lines.filter((l) => l.kind === "grant");
+  const contracts = lines.filter((l) => l.kind === "contract");
+  const dates = lines.map((l) => l.date).sort();
+  return {
+    grantCount: grants.length,
+    contractCount: contracts.length,
+    grantValue: sum(grants),
+    contractValue: sum(contracts),
+    dndContractValue: sum(contracts.filter((l) => l.ownerOrg === "dnd-mdn")),
+    firstDate: dates[0] ?? null,
+    lastDate: dates.at(-1) ?? null,
+  };
+}
+
+/** Two rows of one contract: the newest one's facts, under the profile that fits its vendor best. */
+function merge(a: Contract, b: Contract): Contract {
+  const [older, newer] = a.order <= b.order ? [a, b] : [b, a];
+  const dates = [a.firstDate, b.firstDate, a.lastDate, b.lastDate].filter(Boolean).sort();
+  const merged = { ...newer, firstDate: dates[0] ?? "", lastDate: dates.at(-1) ?? "" };
+  if (older.vendor !== newer.vendor) return merged;
+  const { profile, area, fit } = FIT[older.fit] > FIT[newer.fit] ? older : newer;
+  return { ...merged, profile, area, fit, names: [...new Set([...older.names, ...newer.names])] };
 }
 
 export class ProfileBuilder {
-  readonly stats: ProfileStats = {
+  readonly stats = {
     grantRows: 0,
     skippedNotCompany: 0,
     contractRows: 0,
@@ -95,165 +160,100 @@ export class ProfileBuilder {
     contractsAmbiguous: 0,
     contractOnlyCompanies: 0,
   };
-  private readonly accs = new Map<string, Acc>();
-  private nameIndex: Map<string, Set<string>> | null = null;
-  private readonly seenContracts = new Set<string>();
+  private readonly companies = new Map<string, Company>();
+  /** Keys of the grant companies per normalized name and postal area. */
+  private grantees: Map<string, Set<string>> | null = null;
+  private readonly contracts = new Map<string, Contract>();
 
-  constructor(private readonly maxLines = 12) {}
-
-  private acc(key: string): Acc {
-    let a = this.accs.get(key);
-    if (!a) {
-      a = {
-        key,
-        names: new Set(),
-        bn: null,
-        cities: new Set(),
-        provinces: new Set(),
-        areas: new Set(),
-        grantRows: [],
-        contractLines: [],
-        contractCount: 0,
-        contractValue: 0,
-        dndContractValue: 0,
-      };
-      this.accs.set(key, a);
-    }
-    return a;
+  private company(key: string): Company {
+    let c = this.companies.get(key);
+    if (!c) this.companies.set(key, (c = newCompany(key)));
+    return c;
   }
 
   /** One row of grants.csv. Individuals (recipient_type other than F) are skipped entirely. */
-  addGrant(r: Record<string, string>): void {
+  addGrant(r: Row): void {
     this.stats.grantRows++;
-    if ((r.recipient_type ?? "").trim() !== "F") {
+    if (text(r.recipient_type) !== "F") {
       this.stats.skippedNotCompany++;
       return;
     }
     const name = first(r.recipient_legal_name);
     if (!name) return;
     const bn = businessNumberRoot(first(r.recipient_business_number));
-    const area = postalFsa(first(r.recipient_postal_code));
-    const key = bn ? `bn:${bn}` : `n:${nameKey(name)}|${nameKey(first(r.recipient_city))}`;
-    const a = this.acc(key);
-    a.names.add(name);
-    if (bn) a.bn = bn;
     const city = first(r.recipient_city);
-    if (city) a.cities.add(city);
-    const prov = first(r.recipient_province);
-    if (prov) a.provinces.add(prov);
-    if (area) a.areas.add(area);
-    a.grantRows.push({
-      kind: "grant",
-      date: r.agreement_start_date ?? "",
-      department: first(r.owner_org_title),
-      ownerOrg: (r.owner_org ?? "").trim(),
-      programme: first(r.prog_name_en),
-      title: (r.agreement_title_en ?? "").trim(),
-      description: (r.description_en ?? "").trim(),
-      value: num(r.agreement_value),
-      ref: `${r.ref_number ?? ""}#${r.amendment_number ?? "0"}`,
-    });
+    const province = first(r.recipient_province);
+    const area = postalFsa(first(r.recipient_postal_code));
+    const c = this.company(bn ? `bn:${bn}` : `n:${nameKey(name)}|${nameKey(city)}`);
+    c.businessNumber = bn;
+    c.names.add(name);
+    if (city) c.cities.add(city);
+    if (province) c.provinces.add(province);
+    if (area) c.areas.add(area);
+    const ref = `${r.ref_number ?? ""}#${r.amendment_number ?? "0"}`;
+    const [agreement, amendment] = ref.split("#");
+    const held = c.grants.get(agreement!);
+    if (!held || Number(amendment) >= Number(held.ref.split("#")[1]))
+      c.grants.set(agreement!, toLine("grant", r, r.agreement_start_date, r.agreement_value, ref));
   }
 
-  private buildNameIndex(): Map<string, Set<string>> {
-    const idx = new Map<string, Set<string>>();
-    for (const a of this.accs.values())
-      for (const n of a.names)
-        for (const area of a.areas) {
-          const k = `${nameKey(n)}|${area}`;
-          let s = idx.get(k);
-          if (!s) idx.set(k, (s = new Set()));
-          s.add(a.key);
+  private indexGrantees() {
+    const index = new Map<string, Set<string>>();
+    for (const c of this.companies.values())
+      for (const name of c.names)
+        for (const area of c.areas) {
+          const k = `${nameKey(name)}|${area}`;
+          index.set(k, (index.get(k) ?? new Set()).add(c.key));
         }
-    return idx;
+    return index;
   }
 
   /** One row of contracts.csv. Call after every grant row has been added. */
-  addContract(r: Record<string, string>): void {
+  addContract(r: Row): void {
     this.stats.contractRows++;
-    this.nameIndex ??= this.buildNameIndex();
+    this.grantees ??= this.indexGrantees();
     const name = first(r.vendor_name);
     if (!name) return;
-    const area = postalFsa(first(r.vendor_postal_code));
-    const nk = nameKey(name);
-    const matches = area ? this.nameIndex.get(`${nk}|${area}`) : undefined;
-    let key: string;
-    if (matches && matches.size > 1) {
-      this.stats.contractsAmbiguous++;
-      return;
-    }
-    if (matches && matches.size === 1) {
-      key = [...matches][0]!;
-      this.stats.contractsLinked++;
-    } else {
-      key = `n:${nk}|${area ?? ""}`;
-      if (!this.accs.has(key)) this.stats.contractOnlyCompanies++;
-    }
-    const line: ProfileLine = {
-      kind: "contract",
-      date: r.contract_date ?? "",
-      department: first(r.owner_org_title),
-      ownerOrg: (r.owner_org ?? "").trim(),
-      programme: "",
-      title: "",
-      description: (r.description_en ?? "").trim(),
-      value: num(r.contract_value),
-      ref: r.reference_number ?? "",
+    const vendor = nameKey(name);
+    const area = postalFsa(first(r.vendor_postal_code)) ?? "";
+    const matches = [...(this.grantees.get(`${vendor}|${area}`) ?? [])];
+    const registered = matches.filter((key) => this.companies.get(key)!.businessNumber);
+    const grantee = [matches, registered].find((fits) => fits.length === 1)?.[0];
+    if (grantee) this.stats.contractsLinked++;
+    else if (matches.length) this.stats.contractsAmbiguous++;
+
+    const ref = r.reference_number ?? "";
+    const line = toLine("contract", r, r.contract_date, r.contract_value, ref);
+    const number = text(r.procurement_id);
+    // Without a number, only rows that say the same thing are the same contract.
+    const id = number
+      ? `${line.ownerOrg}|${number}`
+      : [vendor, area, line.date, line.value, line.description, line.ownerOrg].join("|");
+    // Rows from before 2016 have no reporting period, but their reference names it.
+    const period = text(r.reporting_period) || (/\d{4}-\d{4}-Q\d/.exec(ref)?.[0] ?? "");
+    const row: Contract = {
+      order: `${period}|${line.date}|${ref}`,
+      line,
+      firstDate: line.date,
+      lastDate: line.date,
+      vendor,
+      names: [name],
+      area,
+      profile: grantee ?? `n:${vendor}|${area}`,
+      fit: grantee ? "grant company" : area ? "name and area" : "name only",
     };
-    // Contract files repeat an agreement in several years' files: count it once.
-    const sig = `${key}|${line.date}|${line.value}|${line.description}|${line.ownerOrg}`;
-    if (this.seenContracts.has(sig)) return;
-    this.seenContracts.add(sig);
-    const a = this.acc(key);
-    a.names.add(name);
-    if (area) a.areas.add(area);
-    a.contractCount++;
-    a.contractValue += line.value;
-    if (line.ownerOrg === "dnd-mdn") a.dndContractValue += line.value;
-    a.contractLines.push(line);
-    if (a.contractLines.length > this.maxLines * 3) {
-      a.contractLines.sort((x, y) => linePriority(y) - linePriority(x));
-      a.contractLines.length = this.maxLines;
-    }
+    const held = this.contracts.get(id);
+    this.contracts.set(id, held ? merge(held, row) : row);
   }
 
   finish(): CompanyProfile[] {
-    const out: CompanyProfile[] = [];
-    for (const a of this.accs.values()) {
-      // Latest amendment of each agreement only.
-      const byAgreement = new Map<string, ProfileLine>();
-      for (const row of a.grantRows) {
-        const [ref, amend] = row.ref.split("#");
-        const cur = byAgreement.get(ref!);
-        if (!cur || Number(amend) >= Number(cur.ref.split("#")[1])) byAgreement.set(ref!, row);
-      }
-      const grants = [...byAgreement.values()];
-      const all = [...grants, ...a.contractLines];
-      all.sort((x, y) => linePriority(y) - linePriority(x));
-      const dates = [...grants, ...a.contractLines]
-        .map((l) => l.date)
-        .filter(Boolean)
-        .sort();
-      const names = [...a.names].sort((x, y) => x.length - y.length);
-      out.push({
-        key: a.key,
-        name: names[0]!,
-        otherNames: names.slice(1, 4),
-        businessNumber: a.bn,
-        cities: [...a.cities].slice(0, 3),
-        provinces: [...a.provinces].slice(0, 2),
-        areas: [...a.areas].slice(0, 3),
-        grantCount: grants.length,
-        contractCount: a.contractCount,
-        grantValue: Math.round(grants.reduce((s, l) => s + l.value, 0)),
-        contractValue: Math.round(a.contractValue),
-        dndContractValue: Math.round(a.dndContractValue),
-        firstDate: dates[0] ?? null,
-        lastDate: dates.at(-1) ?? null,
-        lines: all.slice(0, this.maxLines),
-      });
+    for (const held of this.contracts.values()) {
+      if (!this.companies.has(held.profile)) this.stats.contractOnlyCompanies++;
+      const c = this.company(held.profile);
+      held.names.forEach((name) => c.names.add(name));
+      if (held.area) c.areas.add(held.area);
+      c.contracts.push(held);
     }
-    out.sort((x, y) => (x.key < y.key ? -1 : 1));
-    return out;
+    return [...this.companies.values()].map(toProfile).sort((x, y) => (x.key < y.key ? -1 : 1));
   }
 }

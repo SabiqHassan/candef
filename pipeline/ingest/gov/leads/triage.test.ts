@@ -2,38 +2,27 @@ import { afterEach, describe, expect, it } from "vitest";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import {
-  classifyHeldRow,
-  assertTriageOutputDir,
-  triageHeldRows,
-  type HeldRow,
-  type ResearchProfile,
-} from "./triage";
+import { classifyHeldRow, triageHeldRows, type HeldRow, type ResearchProfile } from "./triage";
 import { toContractRow } from "../tbs";
 import { rowLocator } from "../locators";
+import { assertCacheDir } from "../output";
 
 const profile: ResearchProfile = {
   orgId: "org_fictional_aster",
   slug: "fictional-aster",
-  name: "Fictional Aster Ltd.",
   legalNames: ["Fictional Aster Ltd."],
   foundedYears: [2019],
-  provinces: ["ON"],
-  cities: ["Ottawa"],
-  postalAreas: ["K1A"],
   locations: [{ province: "ON", city: "Ottawa", postalArea: "K1A" }],
   departments: ["fictional-dept"],
   programmes: ["Fictional Technology Programme"],
+  assertionIds: [],
 };
 const row: HeldRow = {
-  dataset: "grants",
-  locator: "fictional row 1",
   name: "Fictional Aster Inc.",
   startOn: "2024-03-01",
   date: "2024-03-01",
   dateBasis: "start",
   value: "12345",
-  currency: "CAD",
   province: "ON",
   city: "Ottawa",
   postalArea: null,
@@ -58,8 +47,6 @@ describe("held government rows are triage, never acceptance", () => {
   it("never turns missing data at a second recorded location into a hard mismatch", () => {
     const multi = {
       ...profile,
-      provinces: ["ON", "BC"],
-      cities: ["Ottawa", "Vancouver"],
       locations: [
         { province: "ON", city: "Ottawa", postalArea: "K1A" },
         { province: "BC", city: "Vancouver", postalArea: null },
@@ -74,7 +61,6 @@ describe("held government rows are triage, never acceptance", () => {
         { ...row, province: "AB" },
         {
           ...multi,
-          provinces: ["ON"],
           locations: [multi.locations[0]!, { province: null, city: "Vancouver", postalArea: null }],
         },
       ).verdict,
@@ -111,7 +97,7 @@ describe("held government rows are triage, never acceptance", () => {
     expect(
       classifyHeldRow(
         { ...row, startOn: null, date: "2010-01-01", dateBasis: "award" },
-        { ...profile, foundedYears: [], provinces: [], cities: [], postalAreas: [] },
+        { ...profile, foundedYears: [], locations: [] },
       ).verdict,
     ).toBe("unknown");
     expect(classifyHeldRow(row, { ...profile, legalNames: [] }).verdict).toBe("unknown");
@@ -121,7 +107,7 @@ describe("held government rows are triage, never acceptance", () => {
     const root = mkdtempSync(join(tmpdir(), "candef-triage-"));
     roots.push(root);
     mkdirSync(join(root, "research-cache"));
-    await expect(assertTriageOutputDir(root, join(root, "research-cache", "triage"))).resolves.toBe(
+    await expect(assertCacheDir(root, join(root, "research-cache", "triage"))).resolves.toBe(
       join(root, "research-cache", "triage"),
     );
     for (const dir of [
@@ -130,7 +116,7 @@ describe("held government rows are triage, never acceptance", () => {
       join(root, "research-cache-other"),
       join(root, "research-cache", "..", "research"),
     ])
-      await expect(assertTriageOutputDir(root, dir)).rejects.toThrow(/research-cache/);
+      await expect(assertCacheDir(root, dir)).rejects.toThrow(/research-cache/);
   });
   it("reads only exact locators, skips individuals, preserves inputs and orders deterministically", async () => {
     const root = mkdtempSync(join(tmpdir(), "candef-triage-"));
@@ -179,8 +165,8 @@ describe("held government rows are triage, never acceptance", () => {
       out: join(cache, "triage"),
     };
     const result = await triageHeldRows(options);
-    expect(result.inputCandidates).toBe(2);
-    expect(result.skippedIndividualCandidates).toBe(1);
+    expect(result.summary.inputCandidates).toBe(2);
+    expect(result.summary.skippedIndividualCandidates).toBe(1);
     expect(result.rows).toHaveLength(1);
     expect(result.rows[0]).toMatchObject({
       locator,

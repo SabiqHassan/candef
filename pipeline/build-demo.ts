@@ -15,7 +15,7 @@ const outDir = join(process.cwd(), "public", "data", "demo");
 const previousPositions = readPreviousPositions(outDir);
 
 const corpus = generateDemoCorpus();
-const result = compile(corpus, { today: "2026-10-13", thresholdCad: 100_000, previousPositions });
+const result = compile(corpus, { today: "2026-10-13", previousPositions });
 for (const w of result.warnings) console.warn(`warning: ${w}`);
 if (!result.ok || !result.snapshot) {
   for (const f of result.failures)

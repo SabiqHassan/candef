@@ -30,6 +30,14 @@ const candef = (...args: string[]) =>
   });
 
 describe("candef CLI", () => {
+  it("a flag whose value was forgotten stops the command; the next flag is not taken for it", () => {
+    // Read-only on purpose: without the check this would run on the real research folder.
+    const status = candef("status", "--by", "--dir", temp("candef-cli-"));
+    expect(status.stderr).toContain("--by requires a value");
+    expect(status.status).toBe(1);
+    expect(candef("validate", "--dir").stderr).toContain("--dir requires a value");
+  }, 20000);
+
   it("new → ledger → validate on a fresh research tree", () => {
     const dir = temp("candef-cli-");
     expect(candef("new", "company", "Fictional Delta Systems", "--dir", dir).status).toBe(0);
@@ -115,6 +123,45 @@ describe("candef CLI", () => {
     expect(html).toMatch(/Nothing on this page is approved/);
     expect(html).toMatch(/no capture/);
   });
+});
+
+describe("candef usage errors", () => {
+  it.each([
+    ["usage: new <kind> <name>", "new", "company"],
+    ["usage: source add <url>", "source", "add"],
+    ["--kind is required", "source", "add", "https://example.org/x"],
+    ["usage: capture <sourceId>", "capture"],
+    ["--method browser|manual is required with --file", "capture", "src_x", "--file", "x.html"],
+    ["usage: fingerprint <sourceId>", "fingerprint"],
+    ["usage: ledger <slug> <topic> <outcome>", "ledger", "x"],
+    ["--searched is required", "ledger", "x", "financing", "found"],
+    ["orgs/x.yaml not found", "ledger", "x", "financing", "found", "--searched", "site"],
+  ])("exits 1 and says: %s", (message, ...args) => {
+    const r = candef(...args, "--dir", temp("candef-cli-"));
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain(`candef: ${message}`);
+  });
+
+  it("names the field when a value is not one the schema allows", () => {
+    const r = candef("new", "airline", "Fictional Kilo", "--dir", temp("candef-cli-"));
+    expect(r.status).toBe(1);
+    expect(r.stderr).toMatch(/^candef: input: /);
+  });
+
+  it("reports a research folder that does not load, without writing", () => {
+    const dir = temp("candef-cli-");
+    mkdirSync(join(dir, "orgs"));
+    writeFileSync(join(dir, "orgs", "broken.yaml"), "org: { id: x }\n");
+    expect(candef("status", "--dir", dir).stderr).toContain(
+      "candef: research/ does not validate; run `candef validate`",
+    );
+    const added = candef("new", "company", "Fictional Lima", "--dir", dir);
+    expect(added.stderr).toMatch(/research\/ has \d+ problem\(s\); run `candef validate` first/);
+    expect(readdirSync(join(dir, "orgs"))).toEqual(["broken.yaml"]);
+    const report = join(temp("candef-cache-"), "r.html");
+    expect(candef("report", "--dir", dir, "--out", report).status).toBe(0);
+    expect(readFileSync(report, "utf8")).toContain("corpus does not load");
+  }, 20000);
 });
 
 describe("candef status", () => {

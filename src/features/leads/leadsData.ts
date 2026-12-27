@@ -1,129 +1,172 @@
 /**
- * Loading the lead-search data (`/data/<dataset>/leads.json`) and searching it in the browser.
- * The file is fetched only when the leads page opens, and parsed once per visit. The same ranking
- * code as the command-line search runs here (src/domain/leads/search.ts).
+ * Loading the lead-search data (`/data/<dataset>/leads.json`, then the file it names) and searching
+ * it in the browser. It is fetched only when the leads page opens, and once per visit. The same
+ * ranking code as the command-line search runs here (src/domain/leads/search.ts).
  */
-import { useEffect, useState } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import { DATASET } from "../../data/dataSource";
-import type { DocTerms } from "../../domain/leads/rank";
 import {
-  rankLeads,
-  termsOf,
-  withDefaults,
-  type LeadQuery,
-  type Ranked,
-} from "../../domain/leads/search";
-import {
-  LEADS_FILE_VERSION,
-  type LeadsFile,
-  type SiteLead,
-  type SiteLine,
-} from "../../domain/leads/siteTypes";
+  PAGE_LEADS,
+  pause,
+  unpackLeads,
+  type LeadsStart,
+  type PackedLeads,
+} from "../../domain/leads/packed";
+import type { SearchQuery } from "../../domain/leads/query";
+import { termsOf } from "../../domain/leads/rank";
+import { rankLeads } from "../../domain/leads/search";
+import type { LeadsFile, SiteLead } from "../../domain/leads/siteData";
+import { LEADS_FILE_VERSION } from "../../domain/leads/siteTypes";
 
+export interface LeadsReady {
+  status: "ready";
+  /** The answer to an empty search, in order: what the page opens with. */
+  first: SiteLead[];
+  /** Its `leads` are at first only those of `first`; it can be searched once `rest` is "loaded". */
+  data: LeadsFile;
+  rest: "loading" | "loaded" | { error: string };
+}
 export type LeadsLoad =
-  | { status: "loading" }
-  | { status: "missing" }
-  | { status: "error"; message: string }
-  | { status: "ready"; data: LeadsFile };
+  { status: "loading" } | { status: "missing" } | { status: "error"; message: string } | LeadsReady;
 
-/** Where the data is, for a given dataset (a build ships exactly one). */
-export const leadsUrl = (dataset: string = DATASET) =>
-  `${import.meta.env.BASE_URL}data/${dataset}/leads.json`;
+/** Why the leads could not be loaded, in words for the visitor. */
+export class LeadsError extends Error {}
+
+const DAMAGED = "The leads data arrived incomplete or damaged. Please try again.";
 
 /**
- * Reads and sanity-checks the file. A build without lead data answers 404 (or the host's HTML
- * fallback page): that is "missing", not an error. Full schema validation happens when the file is
- * written (pipeline), not here: 8,000+ leads would make a second pass slow.
+ * The content of a data file, or null when the site does not have it. Always checked with the
+ * server: the browser may have stored a file of an earlier release, or a failed answer that would
+ * otherwise come back at every new attempt.
  */
-export async function loadLeads(
-  url: string = leadsUrl(),
-  fetchImpl: typeof fetch = fetch,
-  signal?: AbortSignal,
-): Promise<LeadsLoad> {
-  let res: Response;
-  try {
-    res = await fetchImpl(url, { signal });
-  } catch {
-    return {
-      status: "error",
-      message: "The leads data could not be reached. Check your connection and try again.",
-    };
-  }
-  if (res.status === 404) return { status: "missing" };
-  if (!res.ok)
-    return {
-      status: "error",
-      message: `The leads data is unavailable right now (HTTP ${res.status}).`,
-    };
-  let data: unknown;
-  try {
-    data = JSON.parse(await res.text());
-  } catch {
-    // A host that answers a missing file with its HTML page lands here too.
-    return { status: "missing" };
-  }
-  const f = data as Partial<LeadsFile> | null;
-  if (!f || f.format !== "candef-leads" || !Array.isArray(f.leads) || !f.meta)
-    return {
-      status: "error",
-      message: "The leads data arrived incomplete or damaged. Please try again.",
-    };
-  if (f.version !== LEADS_FILE_VERSION)
-    return {
-      status: "error",
-      message:
-        "This version of CANDEF cannot read the leads data. Reloading the page usually fixes this.",
-    };
-  return { status: "ready", data: f as LeadsFile };
-}
-
-export function useLeads(): LeadsLoad & { retry: () => void } {
-  const [state, setState] = useState<LeadsLoad>({ status: "loading" });
-  const [attempt, setAttempt] = useState(0);
-  useEffect(() => {
-    const abort = new AbortController();
-    loadLeads(leadsUrl(), fetch, abort.signal).then(
-      (s) => !abort.signal.aborted && setState(s),
-      () => undefined,
+async function read<T>(file: string): Promise<T | null> {
+  const url = `${import.meta.env.BASE_URL}data/${DATASET}/${file}`;
+  const res = await fetch(url, { cache: "no-cache" }).catch(() => {
+    throw new LeadsError(
+      "The leads data could not be reached. Check your connection and try again.",
     );
-    return () => abort.abort();
-  }, [attempt]);
-  const retry = () => {
-    setState({ status: "loading" });
-    setAttempt((n) => n + 1);
+  });
+  if (res.status === 404) return null;
+  if (!res.ok)
+    throw new LeadsError(`The leads data is unavailable right now (HTTP ${res.status}).`);
+  const text = await res.text().catch(() => {
+    throw new LeadsError(
+      "The leads download was interrupted. Check your connection and try again.",
+    );
+  });
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    // Some hosts answer a missing file with their HTML page; anything else is a cut-off download.
+    if (text.trimStart().startsWith("<")) return null;
+    throw new LeadsError(DAMAGED);
+  }
+}
+
+/**
+ * Loads the leads in two steps and reports each: first the leads of the first screen, then all of
+ * them. A build without lead data has no file: that is "missing", not an error. Full schema
+ * validation happens when the files are written (pipeline), not here: a second pass over 8,000+
+ * leads would be slow.
+ */
+export async function loadLeads(report: (load: LeadsLoad) => void): Promise<LeadsLoad> {
+  const end = (load: LeadsLoad) => {
+    report(load);
+    return load;
   };
-  return { ...state, retry };
+  let shown: Pick<LeadsReady, "first" | "data"> | undefined;
+  try {
+    const start = await read<LeadsStart>("leads.json");
+    if (!start) return end({ status: "missing" });
+    if (start.format !== "candef-leads" || !start.meta) throw new LeadsError(DAMAGED);
+    if (start.version !== LEADS_FILE_VERSION)
+      throw new LeadsError(
+        "This version of CANDEF cannot read the leads data. Reloading the page usually fixes this.",
+      );
+    const { rest, ...file } = start;
+    const first = await unpackLeads(start.leads);
+    shown = { first, data: { ...file, leads: first } };
+    let leads = first;
+    if (rest) {
+      report({ status: "ready", ...shown, rest: "loading" });
+      const others = await read<PackedLeads>(rest);
+      if (!others)
+        throw new LeadsError(
+          "The leads data was updated while this page was open. Try again to load the new version.",
+        );
+      leads = [...first, ...(await unpackLeads(others))];
+    }
+    if (leads.length !== file.meta.count) throw new LeadsError(DAMAGED);
+    shown = { first, data: { ...file, leads } };
+    report({ status: "ready", ...shown, rest: "loading" });
+    // Reads the words of all leads in steps of 40 ms, so that no search has to wait for that.
+    let started = performance.now();
+    for (const lead of leads) {
+      termsOf(lead);
+      if (performance.now() - started < 40) continue;
+      await pause();
+      started = performance.now();
+    }
+    return end({ status: "ready", ...shown, rest: "loaded" });
+  } catch (e) {
+    // A file that parses but does not have the expected parts fails while it is unpacked.
+    const message = e instanceof LeadsError ? e.message : DAMAGED;
+    return end(
+      shown
+        ? { status: "ready", ...shown, rest: { error: message } }
+        : { status: "error", message },
+    );
+  }
 }
 
-// ---- Search --------------------------------------------------------------------------------------
+/** What the page shows now: one download and one index per visit, so coming back to it is instant. */
+let current: LeadsLoad = { status: "loading" };
+let running: Promise<LeadsLoad> | null = null;
+const listeners = new Set<() => void>();
+const show = (load: LeadsLoad) => {
+  current = load;
+  listeners.forEach((listener) => listener());
+};
 
-export interface LeadsIndex {
-  data: LeadsFile;
-  termsFor: (d: SiteLead) => DocTerms;
+/** Loads the leads unless that has been done or is under way. After a failure it tries again. */
+export function sharedLeads(): Promise<LeadsLoad> {
+  if (running) return running;
+  // Leads that are on the screen stay there during a second attempt, also when that fails.
+  const shown = current.status === "ready" ? current : null;
+  show(shown ? { ...shown, rest: "loading" } : { status: "loading" });
+  running = loadLeads((load) =>
+    show(shown && load.status === "error" ? { ...shown, rest: { error: load.message } } : load),
+  ).then((load) => {
+    if (failure(load)) running = null;
+    return load;
+  });
+  return running;
 }
 
-/** Caches each company's term index, so a keystroke re-scores without re-reading the text. */
-export function indexLeads(data: LeadsFile): LeadsIndex {
-  const cache = new WeakMap<SiteLead, DocTerms>();
-  return {
-    data,
-    termsFor(d) {
-      let t = cache.get(d);
-      if (!t) cache.set(d, (t = termsOf(d)));
-      return t;
-    },
-  };
+const failure = (load: LeadsLoad) => {
+  if (load.status === "error") return load.message;
+  return load.status === "ready" && typeof load.rest === "object" ? load.rest.error : null;
+};
+
+/** Every lead, once they have all arrived; for the assistant, which may search at any moment. */
+export async function allLeads(): Promise<LeadsFile> {
+  const load = await sharedLeads();
+  if (load.status === "ready" && load.rest === "loaded") return load.data;
+  throw new LeadsError(failure(load) ?? "This edition of CANDEF does not include the lead search.");
 }
 
-export interface LeadsResult {
-  total: number;
-  /** Best first, cut to `limit`. */
-  hits: Ranked<SiteLead>[];
+const subscribe = (listener: () => void) => {
+  listeners.add(listener);
+  return () => void listeners.delete(listener);
+};
+export function useLeads(): LeadsLoad {
+  useEffect(() => void sharedLeads(), []);
+  return useSyncExternalStore(subscribe, () => current);
 }
 
-/** The site's filters as a shared SearchQuery (tier A only: that is what the file holds). */
-export function searchLeadsIn(index: LeadsIndex, query: Partial<LeadQuery> = {}): LeadsResult {
-  const q = withDefaults({ tiers: index.data.meta.tiers, limit: 100, ...query });
-  const ranked = rankLeads(index.data.leads, q, index.termsFor, (l) => (l as SiteLine).tags);
-  return { total: ranked.length, hits: ranked.slice(0, q.limit) };
+/** The best leads for a query (100 unless it says otherwise), and how many matched in all. */
+export function searchLeadsIn({ leads, meta }: LeadsFile, query: Partial<SearchQuery> = {}) {
+  const q = { tiers: meta.tiers, limit: PAGE_LEADS, ...query };
+  const ranked = rankLeads(leads, q, (line) => line.tags);
+  return { total: ranked.length, hits: ranked.slice(0, q.limit).map(({ d }) => d) };
 }

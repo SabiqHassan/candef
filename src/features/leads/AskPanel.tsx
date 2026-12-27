@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { AskError, ASK_MODELS, askInBrowser } from "./browserAsk";
-import type { LeadsIndex } from "./leadsData";
+import { allLeads, LeadsError } from "./leadsData";
 import styles from "./leads.module.css";
 
 const EXAMPLES = [
@@ -23,10 +23,10 @@ const BROWSER_MODE = import.meta.env.VITE_ASK_MODE === "browser";
  * keeps it in memory (not stored, gone on reload). Local mode posts to /api/ask, served by
  * `scripts/leads-ask-server.ts`, which holds the key and checks every citation against the stored rows.
  */
-export function AskPanel({ index }: { index: LeadsIndex }) {
+export function AskPanel() {
   const [question, setQuestion] = useState("");
   const [apiKey, setApiKey] = useState("");
-  const [model, setModel] = useState<string>(ASK_MODELS[0].id);
+  const [model, setModel] = useState<string>(ASK_MODELS[0][0]);
   const [busy, setBusy] = useState(false);
   const [reply, setReply] = useState<AskReply | null>(null);
 
@@ -41,7 +41,12 @@ export function AskPanel({ index }: { index: LeadsIndex }) {
     setReply(null);
     try {
       if (BROWSER_MODE) {
-        const answer = await askInBrowser({ apiKey: apiKey.trim(), model, question: q, index });
+        const answer = await askInBrowser({
+          apiKey: apiKey.trim(),
+          model,
+          question: q,
+          data: allLeads,
+        });
         setReply({
           answer,
           note: "Unverified leads from public government data. Answered by the model you chose, using only the loaded search results.",
@@ -58,7 +63,7 @@ export function AskPanel({ index }: { index: LeadsIndex }) {
     } catch (e) {
       setReply({
         error:
-          e instanceof AskError
+          e instanceof AskError || e instanceof LeadsError
             ? e.message
             : "The ask service is not running here. Start it with: npx tsx scripts/leads-ask-server.ts",
       });
@@ -70,7 +75,7 @@ export function AskPanel({ index }: { index: LeadsIndex }) {
   return (
     <section className={styles.ask} aria-labelledby="ask-title">
       <h2 id="ask-title">Ask in plain language</h2>
-      {BROWSER_MODE ? (
+      {BROWSER_MODE && (
         <div className={styles.askKey}>
           <label htmlFor="ask-key" className={styles.askLabel}>
             Your Anthropic API key. It is sent only to api.anthropic.com from this page, kept in
@@ -88,15 +93,15 @@ export function AskPanel({ index }: { index: LeadsIndex }) {
               onChange={(e) => setApiKey(e.target.value)}
             />
             <select aria-label="Model" value={model} onChange={(e) => setModel(e.target.value)}>
-              {ASK_MODELS.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.label}
+              {ASK_MODELS.map(([id, label]) => (
+                <option key={id} value={id}>
+                  {label}
                 </option>
               ))}
             </select>
           </div>
         </div>
-      ) : null}
+      )}
       <form
         onSubmit={(e) => {
           e.preventDefault();
@@ -137,7 +142,7 @@ export function AskPanel({ index }: { index: LeadsIndex }) {
       <div className={styles.askOut} role="region" aria-live="polite" aria-label="Answer">
         {reply?.answer ?? reply?.error ?? (busy ? "Searching…" : "")}
       </div>
-      {reply?.note ? <p className={styles.askNote}>{reply.note}</p> : null}
+      {reply?.note && <p className={styles.askNote}>{reply.note}</p>}
     </section>
   );
 }

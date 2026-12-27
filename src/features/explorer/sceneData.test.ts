@@ -9,7 +9,14 @@ import { compile } from "../../../pipeline/compile/compile";
 import { generateStressCorpus } from "../../../pipeline/synthetic/stress";
 import { ZoomLevel } from "../../graph/engine/types";
 import { indexSnapshot } from "../../domain";
-import { buildLensScene, edgeMask, nodeMask, relatedNodes } from "./sceneData";
+import {
+  buildLensScene,
+  drawnCounts,
+  edgeMask,
+  FEW_LINES,
+  nodeMask,
+  relatedNodes,
+} from "./sceneData";
 
 const { corpus, manifest } = generateStressCorpus({ companies: 500, seed: 21 });
 const snap = compile(corpus, { today: "2026-10-13" }).snapshot!;
@@ -152,6 +159,51 @@ describe("what is drawn at each zoom level", () => {
     expect(detail.every((e) => e.kind === "capital")).toBe(true);
   });
 
+  it("a view with few relationships draws each of them at every zoom", () => {
+    /** The same network with at most `count` relationships per view. */
+    const smaller = (count: number) => {
+      const { lenses } = snap.graph;
+      const cut = (lens: "capital" | "contracts") => ({
+        ...lenses[lens],
+        edges: lenses[lens].edges.slice(0, count),
+      });
+      const graph = {
+        ...snap.graph,
+        lenses: { ...lenses, capital: cut("capital"), contracts: cut("contracts") },
+      };
+      return indexSnapshot({ ...snap, graph });
+    };
+    for (const lens of ["capital", "contracts"] as const) {
+      const few = buildLensScene(smaller(FEW_LINES), lens);
+      const detail = edgeMask(few, input({ zoom: ZoomLevel.Detail }));
+      for (const zoom of [ZoomLevel.Overview, ZoomLevel.Region]) {
+        const mask = edgeMask(few, input({ zoom }));
+        expect(mask).toEqual(detail);
+        const shown = drawn(few, mask);
+        expect(shown.length).toBeGreaterThan(50);
+        expect(shown.every((e) => e.kind !== "bundle")).toBe(true);
+        for (const e of shown)
+          if (e.kind === "procurement") expect(e.valueCad ?? 0).toBeGreaterThanOrEqual(THRESHOLD);
+      }
+      const many = buildLensScene(smaller(FEW_LINES + 1), lens);
+      expect(drawn(many, edgeMask(many, input())).every((e) => e.kind === "bundle")).toBe(true);
+    }
+    // A time filter leaves fewer lines in the scene, but does not change how they are drawn.
+    const early = buildLensScene(ix, "capital", { mode: "began", year: 2012 });
+    expect(early.few).toBe(false);
+  });
+
+  it("with grants hidden, a body that only gave grants leaves the map", () => {
+    const everyone = new Set(ix.companies.map((c) => c.id));
+    const shown = nodeMask(contracts, everyone, ix);
+    const without = nodeMask(contracts, everyone, ix, false);
+    contracts.ids.forEach((id, i) => {
+      if (everyone.has(id) || contracts.anchorSector.has(i)) return;
+      const buys = contracts.incident[i]!.some((e) => contracts.edges[e]!.kind === "procurement");
+      expect([shown[i], without[i]]).toEqual([1, Number(buys)]);
+    });
+  });
+
   it("Government: procurement below the threshold is not drawn, grants follow the toggle", () => {
     const detail = drawn(contracts, edgeMask(contracts, input({ zoom: ZoomLevel.Detail })));
     for (const e of detail)
@@ -247,4 +299,23 @@ describe("the time view", () => {
     for (const b of s.edges.filter((e) => e.kind === "bundle"))
       for (const m of b.memberEdgeIds ?? []) expect(ids.has(m)).toBe(true);
   });
+});
+
+it("counts only what is on the map: a filter that hides a company hides its lines", () => {
+  const edges = edgeMask(capital, {
+    selected: null,
+    zoom: ZoomLevel.Detail,
+    showGrants: true,
+    thresholdCad: THRESHOLD,
+  });
+  const count = (companies: string[]) =>
+    drawnCounts(capital, nodeMask(capital, new Set(companies), ix), edges);
+  expect(count(ix.companies.map((c) => c.id))).toEqual({
+    institutions: snap.graph.lenses.capital.institutionIds.length,
+    lines: singles(capital).length,
+  });
+  const { target } = singles(capital)[0]!;
+  const lines = singles(capital).filter((e) => e.target === target);
+  expect(count([target])).toEqual({ institutions: lines.length, lines: lines.length });
+  expect(count([])).toEqual({ institutions: 0, lines: 0 });
 });

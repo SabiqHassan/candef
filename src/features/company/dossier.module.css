@@ -25,7 +25,6 @@
 }
 .lede {
   max-width: 68ch;
-  color: var(--text);
   font-size: var(--fs-lg);
   line-height: 1.55;
   margin: var(--s3) 0 0;
@@ -44,36 +43,22 @@
 .toc a {
   color: var(--text-2);
 }
-.section {
+.dossier section {
   padding: var(--s6) 0;
   border-bottom: 1px solid var(--line);
   scroll-margin-top: 48px;
-}
-.section h2 {
-  font-size: var(--fs-xl);
-  margin-bottom: var(--s3);
 }
 .block {
   margin-top: var(--s4);
 }
 .block h3 {
-  font-size: var(--fs-md);
-  margin-bottom: var(--s2);
   display: flex;
   gap: var(--s2);
-  color: var(--text);
 }
 .facts {
   display: grid;
   grid-template-columns: 180px 1fr;
   gap: var(--s2) var(--s4);
-  margin: 0;
-}
-.facts dt {
-  color: var(--text-muted);
-}
-.facts dd {
-  margin: 0;
 }
 .summary {
   max-width: 72ch;
@@ -107,24 +92,12 @@
   text-underline-offset: 2px;
 }
 .table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: var(--fs-sm);
   margin-top: var(--s2);
 }
 .table th,
 .table td {
-  text-align: left;
   vertical-align: top;
   padding: var(--s2) var(--s3) var(--s2) 0;
-  border-bottom: 1px solid var(--line);
-}
-.table thead th {
-  color: var(--text-muted);
-  font-weight: 500;
-}
-.table tbody th {
-  font-weight: 500;
 }
 .unverified td {
   color: var(--text-2);
@@ -136,32 +109,33 @@
   font-weight: 400;
   margin-top: 2px;
 }
-.muted {
-  color: var(--text-muted);
-}
-.investor {
+.investor,
+.identifier {
   display: block;
 }
-.tranches {
-  list-style: none;
-  margin: var(--s1) 0 0;
-  padding: 0;
+.tranches,
+.supports {
+  margin-top: 2px;
   font-size: var(--fs-xs);
   color: var(--text-2);
 }
-.events {
-  margin: var(--s3) 0 0;
+.tranches {
+  margin-top: var(--s1);
+}
+.events,
+.related ul {
   padding-left: var(--s4);
+  list-style: disc;
+}
+.events {
+  margin-top: var(--s3);
 }
 .sources {
-  list-style: none;
-  margin: 0;
-  padding: 0;
   display: grid;
   gap: var(--s2);
   font-size: var(--fs-sm);
 }
-.sources li {
+.sources > li {
   display: flex;
   gap: var(--s3);
 }
@@ -184,13 +158,7 @@
   grid-template-columns: 1fr 1fr;
   gap: var(--s6);
 }
-.related h3 {
-  font-size: var(--fs-md);
-  margin-bottom: var(--s2);
-}
 .related ul {
-  margin: 0;
-  padding-left: var(--s4);
   display: grid;
   gap: 4px;
 }
@@ -240,20 +208,11 @@
   }
 }
 
-.identifier {
-  display: block;
-}
-
 .supports {
-  margin: 2px 0 0;
-  padding: 0;
-  list-style: none;
-  font-size: var(--fs-xs);
-  color: var(--text-2);
-}
-.supports code {
-  font-family: var(--font-mono);
   overflow-wrap: anywhere;
+}
+.supports li {
+  margin-top: var(--s1);
 }
 
 /* Narrow screens: the section links scroll sideways, and an edge fade shows that more are hidden
@@ -277,7 +236,7 @@
   }
 }
 
-/* Verification basis of the claim a source supports (VERIFICATION_TIERS.md section 9). */
+/* Verification basis of the claim a source supports (VERIFICATION.md section 6). */
 .check {
   color: var(--text);
 }

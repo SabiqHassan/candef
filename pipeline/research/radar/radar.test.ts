@@ -1,9 +1,9 @@
-import { mkdtempSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, readFileSync, existsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { Corpus } from "../../../src/domain/schema/corpus";
-import { limitToRecords } from "../clearance/run";
+import { limitToRecords } from "../check/run";
 import { buildNameIndex, findMentions, matchName } from "./match";
 import {
   extractAmounts,
@@ -299,7 +299,7 @@ describe("radar dates", () => {
   });
 });
 
-describe("clearance record filter", () => {
+describe("record filter of the check", () => {
   it("keeps only listed records, or all without a list", () => {
     const recs = [{ id: "a" }, { id: "b" }, { id: "c" }];
     expect(limitToRecords(recs, ["c", "a"]).map((r) => r.id)).toEqual(["a", "c"]);
@@ -402,5 +402,130 @@ describe("sweep", () => {
     const again = await sweep({ ...opts, now: () => Date.parse("2026-10-30T21:00:00Z") });
     expect(again.leads).toHaveLength(0);
     expect(again.stats.sec.skippedKnownForeign).toBe(0);
+  });
+
+  it("lists new filers and announcements, flags federal rows and reports what went wrong", async () => {
+    const filers = [
+      { cik: "11", name: "New Sensor Co.", state: "A6", industry: "Computers" },
+      { cik: "12", name: "Second Sensor Co.", state: "A8", sold: "Indefinite" },
+      { cik: "13", name: "Some Fund LP", state: "A1", fundType: "Venture Capital Fund" },
+      { cik: "14", name: "Condo | Partners Inc.", state: "Z4", industry: "Residential" },
+      { cik: "15", name: "Missing Co.", state: "A6" },
+      { cik: "16", name: "Example Robotics Inc.", state: "A6", type: "D/A" },
+    ].map((f) => ({ ...f, city: "TROIS-RIVIERES", accession: `00-26-${f.cik}` }));
+    const path = (f: { cik: string; accession: string }) =>
+      `edgar/data/${f.cik}/${f.accession}.txt`;
+    const row = (f: (typeof filers)[number]) =>
+      `D    ${f.name}    ${f.cik}    20261029    ${path(f)}\n`;
+    const entry = (n: number, title: string) =>
+      `<entry><title>${title}</title><updated>2026-10-2${n}T10:00:00Z</updated><link href="https://www.canada.ca/${n}.html"/></entry>`;
+    const pages: Record<string, string> = {
+      "https://www.sec.gov/robots.txt": "",
+      "https://www.canada.ca/robots.txt": "User-agent: *\nDisallow: /3.html\n",
+      [dailyIndexUrl("2026-10-29")]: `${"-".repeat(40)}\n${filers.map(row).join("")}`,
+      ...Object.fromEntries(
+        filers
+          .filter((f) => f.name !== "Missing Co.")
+          .map((f) => [`https://www.sec.gov/Archives/${path(f)}`, submission(f)]),
+      ),
+      "https://www.canada.ca/1.html": "<main>$2 million for satellites</main>",
+      "https://www.canada.ca/2.html": "<main>$3 million for a rink</main>",
+    };
+    const fetchImpl = (async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes("dept=spaceagency"))
+        return new Response(
+          `<feed>${entry(1, "Funding A")}${entry(2, "Funding B")}${entry(3, "Funding C")}</feed>`,
+        );
+      if (url.includes("dept=fednor")) return new Response("busy", { status: 503 });
+      if (url.includes("dept=")) return new Response("<feed></feed>");
+      return url in pages ? new Response(pages[url]) : new Response("", { status: 404 });
+    }) as typeof fetch;
+    const cacheDir = mkdtempSync(join(tmpdir(), "radar-"));
+    const federalIndexFile = join(cacheDir, "leads.jsonl");
+    writeFileSync(
+      federalIndexFile,
+      JSON.stringify({
+        name: "Second Sensor Company",
+        otherNames: ["SECOND SENSOR"],
+        tier: "A",
+        dndContractValue: 1_500_000,
+        csaValue: 0,
+        grantValue: 250_000,
+        contractValue: 1_500_000,
+        provinces: ["QC"],
+      }) + "\n",
+    );
+    const r = await sweep({
+      corpus: corpus(),
+      cacheDir,
+      today: "2026-10-30",
+      federalIndexFile,
+      fetchImpl,
+      sleep: async () => {},
+      now: () => Date.parse("2026-10-30T20:15:00Z"),
+      since: "2026-10-28",
+      dryRun: true,
+    });
+    expect(r.dir).toBeNull();
+    expect(existsSync(join(cacheDir, "radar"))).toBe(false);
+    expect(r.leads[1]!.federal).toEqual({
+      name: "Second Sensor Company",
+      tier: "A",
+      dndContractValue: 1_500_000,
+      csaValue: 0,
+      grantValue: 250_000,
+      contractValue: 1_500_000,
+      provinces: ["QC"],
+    });
+    expect(r.markdown).toMatchInlineSnapshot(`
+      "# Rounds radar, sweep 2026-10-30T2015Z
+
+      Internal. **Leads only: nothing here is evidence.** For each lead, follow docs/RADAR.md section 3 (read the primary source, then record). Kept in research-cache/ (never committed).
+
+      Window: Form D from 2026-10-28, government news from 2026-10-28, to 2026-10-30. Requests made: 29.
+
+      ## 1. Private rounds at companies already in CANDEF (1)
+
+      | Filed | CANDEF company | Filer as reported | Place | Sold of offered (USD, as filed) | First sale | Securities | Form D |
+      | --- | --- | --- | --- | --- | --- | --- | --- |
+      | 2026-10-29 | Example Robotics (example-robotics) | Example Robotics Inc. | Trois-Rivieres, ON | $2,500,000 of $5,000,000 | yet to occur | equity, option or warrant | [D/A (amendment)](https://www.sec.gov/Archives/edgar/data/16/002616/primary_doc.xml) |
+
+      ## 2. Announcements naming CANDEF companies (0)
+
+      None this sweep.
+
+      ## 3. New Canadian companies with private rounds (2 candidates)
+
+      Not in CANDEF. Candidates for a future batch only after the scope check (defence, security, space or dual-use, P-01). Filers with federal defence or space rows are listed first.
+
+      | Filed | Filer | Place | Industry (as filed) | Sold of offered (USD) | Federal rows | Form D |
+      | --- | --- | --- | --- | --- | --- | --- |
+      | 2026-10-29 | Second Sensor Co. | Trois-Rivieres, QC | Other Technology | Indefinite of $5,000,000 | tier A; DND contracts 1.50M, CSA 0.00M, grants 0.25M (index, not verified) | [D](https://www.sec.gov/Archives/edgar/data/12/002612/primary_doc.xml) |
+      | 2026-10-29 | New Sensor Co. | Trois-Rivieres, ON | Computers | $2,500,000 of $5,000,000 | none found in the index | [D](https://www.sec.gov/Archives/edgar/data/11/002611/primary_doc.xml) |
+
+      ## 4. Funding announcements in scope, no CANDEF company named (1)
+
+      | Date | Announcement | From | Amounts in text |
+      | --- | --- | --- | --- |
+      | 2026-10-21 | [Funding A](https://www.canada.ca/1.html) | spaceagency | $2 million |
+
+      ## 5. Not listed (details in leads.json)
+
+      - Canadian Form D filings by pooled investment funds: 1.
+      - Canadian Form D filings in other industries (real estate, finance, mining, health care, retail and similar): 1.
+      - Announcements opened without scope words or amounts: 1.
+
+      ## Run notes
+
+      - SEC: 3 weekday(s), 1 daily index file(s), 6 Form D filings, 5 submissions read, 0 skipped (filer known to be outside Canada), 5 Canadian.
+      - Government of Canada news: 14 feed(s), 3 new item(s), 2 release(s) opened.
+      - News feeds: 0 feed(s), 0 item(s).
+      - SEC: edgar/data/15/00-26-15.txt: HTTP 404 (retried next sweep)
+      - SEC: no daily index yet for 2026-10-30
+      - Government news page https://www.canada.ca/3.html: robots.txt of www.canada.ca disallows /3.html
+      - Government news fednor: HTTP 503
+      "
+    `);
   });
 });

@@ -19,7 +19,10 @@ export function App() {
 }
 
 function Shell() {
-  const { snap } = useData();
+  const { preview, isDemo } = useData().snap.meta;
+  const warning = preview
+    ? "Not reviewed by the owner; not for distribution."
+    : "No company, person, amount or source here is real.";
   const location = useLocation();
   // After an in-app page change, keyboard and screen-reader users start at the new page rather than
   // on the link they activated. Not on first load, and not for search-parameter changes.
@@ -62,34 +65,21 @@ function Shell() {
             </span>
           </NavLink>
         </nav>
-        {snap.meta.preview ? (
+        {(preview || isDemo) && (
           <p
-            className="demo-banner preview-banner"
+            className={preview ? "demo-banner preview-banner" : "demo-banner"}
             role="note"
-            aria-label="Local preview of unverified drafts. Not reviewed by the owner; not for distribution."
+            aria-label={`${preview ? "Local preview of unverified drafts." : "Fictional demonstration data."} ${warning}`}
           >
-            <strong>Local preview: unverified drafts.</strong>
-            <span className="demo-banner-detail">
-              {" "}
-              Not reviewed by the owner; not for distribution.
-            </span>
-          </p>
-        ) : (
-          snap.meta.isDemo && (
-            <p
-              className="demo-banner"
-              role="note"
-              aria-label="Fictional demonstration data. No company, person, amount or source here is real."
-            >
+            {preview ? (
+              <strong>Local preview: unverified drafts.</strong>
+            ) : (
               <strong>
                 Fictional <span className="demo-banner-long">demonstration </span>data.
               </strong>
-              <span className="demo-banner-detail">
-                {" "}
-                No company, person, amount or source here is real.
-              </span>
-            </p>
-          )
+            )}
+            <span className="demo-banner-detail"> {warning}</span>
+          </p>
         )}
       </header>
       <main id="main" className="main" tabIndex={-1}>

@@ -1,48 +1,36 @@
 /**
  * The 3D view (three.js, about 130 KB gzipped) is a separate download: phones open the 2D map by
- * default and a shared dossier link never needs it, so neither pays for it. A visit that will
- * probably show the graph starts the download at boot, in parallel with the data, so desktop users
- * do not wait for it twice. Measured 2026-10-14: every route used to load 914 KB of JavaScript.
+ * default and a shared dossier link never needs it, so neither pays for it. The flat 2D map is its
+ * own small chunk too. A visit that will probably show the graph starts the download at boot, in
+ * parallel with the data, so desktop users do not wait for it twice. Measured 2026-10-14: every
+ * route used to load 914 KB of JavaScript.
  */
 import { lazy } from "react";
+import { routePath } from "../../app/routePath";
 
-let pending: Promise<typeof import("./GraphView")> | null = null;
-
-export function loadGraphView() {
-  pending ??= import("./GraphView").catch((e: unknown) => {
-    pending = null; // A failed download may be retried (for example after the network returns).
-    throw e;
-  });
-  return pending;
+/** One download at a time; a failed one may be retried (for example after the network returns). */
+function once<T>(download: () => Promise<T>) {
+  let pending: Promise<T> | null = null;
+  return () =>
+    (pending ??= download().catch((e: unknown) => {
+      pending = null;
+      throw e;
+    }));
 }
 
-export const LazyGraphView = lazy(() => loadGraphView().then((m) => ({ default: m.GraphView })));
+const load3D = once(() => import("./GraphView").then((m) => ({ default: m.GraphView })));
+const load2D = once(() => import("./GraphView2D").then((m) => ({ default: m.GraphView2D })));
+export const LazyGraphView = lazy(load3D);
+export const LazyGraphView2D = lazy(load2D);
 
-/** The flat 2D map is its own small chunk (no three.js), fetched only when 2D is shown. */
-let pending2d: Promise<typeof import("./GraphView2D")> | null = null;
-export function loadGraphView2D() {
-  pending2d ??= import("./GraphView2D").catch((e: unknown) => {
-    pending2d = null;
-    throw e;
-  });
-  return pending2d;
-}
-export const LazyGraphView2D = lazy(() =>
-  loadGraphView2D().then((m) => ({ default: m.GraphView2D })),
-);
-
-/** Same breakpoint as the explorer's phone layout. */
-const NARROW = "(max-width: 900px)";
+/** The explorer's phone layout (the same breakpoint as its CSS). */
+export const NARROW = "(max-width: 900px)";
 
 /** Starts the download when this page load will probably render the graph. */
-export function preloadGraphForLikelyVisit(
-  location: Pick<Location, "pathname" | "search"> = window.location,
-  narrow: boolean = window.matchMedia(NARROW).matches,
-) {
-  if (location.pathname !== "/") return;
-  const params = new URLSearchParams(location.search);
-  if (params.get("view") === "list") return;
+export function preloadGraphForLikelyVisit() {
+  const params = new URLSearchParams(window.location.search);
+  if (routePath(window.location.pathname) !== "/" || params.get("view") === "list") return;
   // Desktop opens 3D and phones open 2D, unless the address names a mode.
-  const mode = params.get("mode") ?? (narrow ? "2d" : "3d");
-  void (mode === "2d" ? loadGraphView2D() : loadGraphView()).catch(() => undefined);
+  const mode = params.get("mode") ?? (window.matchMedia(NARROW).matches ? "2d" : "3d");
+  (mode === "2d" ? load2D() : load3D()).catch(() => undefined);
 }

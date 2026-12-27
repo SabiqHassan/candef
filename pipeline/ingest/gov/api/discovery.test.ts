@@ -1,7 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { inspectLocal, lookup, newRows, parseQueries, periodKey } from "./discovery";
-import { discoverResource } from "./resources";
-import { columnsFor, locatorFor } from "./rows";
+import { sourceColumns } from "../tbs";
+import {
+  discoverResource,
+  inspectLocal,
+  locatorFor,
+  lookup,
+  newRows,
+  parseQueries,
+  periodKey,
+} from "./discovery";
 import type { SearchPort } from "./client";
 
 const contract = (extra: Record<string, string> = {}) => ({
@@ -158,7 +165,7 @@ describe("discovery leads", () => {
     );
   });
   it("discovers via package_show and rejects ambiguous or missing fingerprint fields", async () => {
-    const fields = [...columnsFor("contracts"), "_id"].map((id) => ({ id, type: "text" }));
+    const fields = [...sourceColumns.contracts, "_id"].map((id) => ({ id, type: "text" }));
     const client = {
       packageShow: async () => ({
         id: "fictional-package",

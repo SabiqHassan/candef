@@ -4,8 +4,7 @@ import { compile } from "./compile";
 import { sealDemoCorpus } from "./hash";
 import { auditCitations } from "./citations";
 import { governmentJurisdiction } from "../../src/domain/government";
-import { evaluateTiers } from "../research/tiers/rules";
-import { inputs } from "../research/tiers/fixture.test-helpers";
+import { check } from "../research/check/fixture.test-helpers";
 
 describe("documented foreign government agreements", () => {
   it("keeps the foreign agency contextual and preserves USD values without TBS rows", () => {
@@ -40,11 +39,9 @@ describe("documented foreign government agreements", () => {
   it("routes non-TBS evidence to owner review and refuses uncited value claims", () => {
     const { corpus, agreement } = foreignFixture();
     agreement.verification = "proposed";
-    expect(evaluateTiers(inputs(corpus)).find((r) => r.id === agreement.id)).toMatchObject({
-      tier: 3,
-      status: "judgement",
-      route: "agreement not from the federal datasets (owner record)",
-    });
+    const checked = check(corpus).find((r) => r.id === agreement.id)!;
+    expect(checked).toMatchObject({ result: "needs_you", judgement: true, recommended: false });
+    expect(checked.reason).toMatch(/not from the federal datasets/);
     agreement.verification = "verified";
     agreement.valueStatements[0]!.evidence = [];
     expect(

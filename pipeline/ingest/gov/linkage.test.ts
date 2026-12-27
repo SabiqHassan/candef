@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { linkRows, contractLink, grantLink } from "./linkage";
+import { linkInput, linkRows } from "./linkage";
 import { buildIndex } from "./match";
 import { toContractRow, toGrantRow } from "./tbs";
 
@@ -16,7 +16,8 @@ const contract = (
   procurement = "fictional-p",
   name = "Fictional Orbit Incorporated",
 ) =>
-  contractLink(
+  linkInput(
+    "contracts",
     toContractRow({
       reference_number: ref,
       procurement_id: procurement,
@@ -29,7 +30,8 @@ const contract = (
     }),
   );
 const grant = (ref: string, bn: string, postal: string) =>
-  grantLink(
+  linkInput(
+    "grants",
     toGrantRow({
       ref_number: ref,
       agreement_number: ref,
@@ -100,6 +102,22 @@ describe("anchored evidence linkage", () => {
       ];
       expect(linkRows(rows, index).some((d) => d.status === "confirmed")).toBe(false);
     }
+  });
+  it("carries a conflict across every key a row bridges", () => {
+    const seeds = [contract("fictional-a", "Z1Z"), contract("fictional-b", "", "p2")];
+    const other = contract("fictional-c", "", "p3", "Fictional Other Inc.");
+    const keyed = [
+      { ...seeds[0]!, keys: ["k1", "k2"] },
+      { ...seeds[1]!, keys: ["k1"] },
+      { ...other, keys: ["k3", "k2"] },
+      { ...contract("fictional-d", "Z1Z", "p4"), keys: ["k4"] },
+    ];
+    const decisions = linkRows(keyed, index);
+    const of = (i: number) => decisions.find((d) => d.rowId === keyed[i]!.rowId)!;
+    expect(of(0).reasons).toEqual(["agreement_identity_conflict", "name+postal"]);
+    expect(of(1)).toMatchObject({ method: "agreement_identity_conflict", outcome: "candidate" });
+    expect(of(2)).toMatchObject({ status: "no_match", outcome: "excluded" });
+    expect(of(3).outcome).toBe("linked");
   });
   it("keeps parent/subsidiary and department boundaries separate", () => {
     const shared = buildIndex([

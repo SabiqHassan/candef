@@ -1,5 +1,4 @@
-import { EdgeFamily, EdgeKind } from "./types";
-import type { SceneData } from "./types";
+import { EdgeKind, edgeFamily, type SceneData } from "./types";
 
 export const NODE_COLORS = [0xa6c4dd, 0xbcb196, 0x87a89b, 0xa1a8ae, 0x708a9d];
 export const NODE_RADII = [1.25, 2.2, 1.8, 2.15, 2.4];
@@ -14,11 +13,16 @@ export const EDGE_COLORS: [number, number, number][] = [
   [0.55, 0.38, 0.12],
   [0.35, 0.38, 0.41], // Corporate lineage: neutral grey, separate from capital and government money.
 ];
+/** A bundle is drawn as an arc of this many straight segments. */
+const BUNDLE_SEGMENTS = 12;
+
+/** The nodes of one kind: their indices, and per node its opacity and relative size. */
 export interface InstanceBuffer {
   indices: number[];
   alpha: Float32Array;
   scale: Float32Array;
 }
+/** The edges of one style, two vertices per segment. */
 export interface SegmentBuffer {
   indices: number[];
   /** One edge ID per tessellated segment, used by screen-space picking. */
@@ -26,6 +30,7 @@ export interface SegmentBuffer {
   positions: Float32Array;
   colors: Float32Array;
   alpha: Float32Array;
+  /** Distance along the edge, for dashes. */
   distance: Float32Array;
 }
 export function buildBuffers(
@@ -36,77 +41,75 @@ export function buildBuffers(
   positions = data.nodes.positions,
   edgeMask: Uint8Array | null = null,
 ) {
-  const grouped: number[][] = Array.from({ length: 5 }, () => []),
-    styles: number[][] = [[], []];
-  let visibleNodes = 0;
-  for (let i = 0; i < data.nodes.count; i++) {
-    grouped[data.nodes.kinds[i]!]!.push(i);
-    if (!mask || mask[i]) visibleNodes++;
-  }
-  const nodes: InstanceBuffer[] = grouped.map((indices) => ({
-    indices,
-    alpha: Float32Array.from(indices, (i) =>
-      mask && !mask[i] ? 0 : selected === null || selected === i || related.has(i) ? 1 : 0.24,
-    ),
-    scale: Float32Array.from(indices, (i) =>
-      mask && !mask[i]
-        ? 0
-        : (i === selected ? 1.8 : related.has(i) ? 1.3 : 1) *
-          Math.sqrt(data.nodes.weights?.[i] ?? 1),
-    ),
-  }));
-  for (let i = 0; i < data.edges.count; i++) {
-    const a = data.edges.source[i]!,
-      b = data.edges.target[i]!;
-    if ((!edgeMask || edgeMask[i]) && (!mask || (mask[a] && mask[b])))
-      styles[data.edges.styles[i]!]!.push(i);
-  }
+  const { nodes: n, edges: e } = data;
+  const shown = (i: number) => !mask || !!mask[i];
+  const alphaOf = (i: number) => {
+    if (!shown(i)) return 0;
+    return selected === null || selected === i || related.has(i) ? 1 : 0.24;
+  };
+  const scaleOf = (i: number) => {
+    if (!shown(i)) return 0;
+    const emphasis = related.has(i) ? 1.3 : 1;
+    return (i === selected ? 1.8 : emphasis) * Math.sqrt(n.weights?.[i] ?? 1);
+  };
+  const nodes: InstanceBuffer[] = NODE_RADII.map((_, kind) => {
+    const indices = n.ids.flatMap((_, i) => (n.kinds[i] === kind ? [i] : []));
+    return {
+      indices,
+      alpha: Float32Array.from(indices, alphaOf),
+      scale: Float32Array.from(indices, scaleOf),
+    };
+  });
+  const visibleNodes = n.ids.filter((_, i) => shown(i)).length;
+
+  const styles: number[][] = [[], []];
+  for (let i = 0; i < e.count; i++)
+    if ((!edgeMask || edgeMask[i]) && shown(e.source[i]!) && shown(e.target[i]!))
+      styles[e.styles[i]!]!.push(i);
   const visibleEdges = styles[0]!.length + styles[1]!.length;
-  const densityAlpha = Math.min(0.18, 3 / Math.sqrt(Math.max(1, visibleEdges)));
-  const edges: SegmentBuffer[] = styles.map((indices) => {
-    const segmentIndices = indices.flatMap((e) =>
-      Array<number>(data.edges.kinds[e] === EdgeKind.Bundle ? 12 : 1).fill(e),
-    );
-    const p = new Float32Array(segmentIndices.length * 6),
-      colors = new Float32Array(p.length),
-      alpha = new Float32Array(segmentIndices.length * 2),
-      distance = new Float32Array(alpha.length);
-    let j = 0;
-    indices.forEach((e) => {
-      const a = data.edges.source[e]!,
-        b = data.edges.target[e]!;
-      const family =
-        data.edges.families?.[e] ??
-        (data.edges.kinds[e] === EdgeKind.Agreement ? EdgeFamily.Procurement : EdgeFamily.Capital);
-      const color = EDGE_COLORS[family] ?? EDGE_COLORS[EdgeFamily.Capital]!;
-      const emphasized = (a === selected && related.has(b)) || (b === selected && related.has(a));
-      const opacity =
-        selected !== null
-          ? emphasized
-            ? 0.8
-            : 0.012
-          : Math.min(
-              0.28,
-              densityAlpha *
-                (data.edges.kinds[e] === EdgeKind.Bundle ? 0.6 : 1) *
-                (0.8 + Math.log2(data.edges.weight[e]! + 1) * 0.12),
-            );
-      const steps = data.edges.kinds[e] === EdgeKind.Bundle ? 12 : 1;
+  // Few lines are plainly visible; from about 280 they are a faint background.
+  const densityAlpha = Math.min(0.36, 3 / Math.sqrt(Math.max(1, visibleEdges)));
+  const opacity = (i: number, a: number, b: number) => {
+    const emphasized = (a === selected && related.has(b)) || (b === selected && related.has(a));
+    if (selected !== null) return emphasized ? 0.8 : 0.012;
+    const byKind = e.kinds[i] === EdgeKind.Bundle ? 0.6 : 1;
+    return Math.min(0.45, densityAlpha * byKind * (0.8 + Math.log2(e.weight[i]! + 1) * 0.12));
+  };
+  const edges = styles.map((indices): SegmentBuffer => {
+    const segmentIndices: number[] = [];
+    const vertices: number[] = [];
+    const colors: number[] = [];
+    const alpha: number[] = [];
+    const distance: number[] = [];
+    for (const i of indices) {
+      const a = e.source[i]!;
+      const b = e.target[i]!;
+      const color = EDGE_COLORS[edgeFamily(e, i)]!;
+      const edgeAlpha = opacity(i, a, b);
+      const curved = e.kinds[i] === EdgeKind.Bundle;
+      const steps = curved ? BUNDLE_SEGMENTS : 1;
       let travelled = 0;
-      for (let s = 0; s < steps; s++, j++) {
-        const start = edgePoint(positions, a, b, s / steps, steps > 1);
-        const end = edgePoint(positions, a, b, (s + 1) / steps, steps > 1);
-        p.set(start, j * 6);
-        p.set(end, j * 6 + 3);
-        colors.set(color, j * 6);
-        colors.set(color, j * 6 + 3);
-        alpha[j * 2] = alpha[j * 2 + 1] = opacity;
-        distance[j * 2] = travelled;
-        travelled += Math.hypot(...end.map((v, k) => v - start[k]!));
-        distance[j * 2 + 1] = travelled;
+      let start = edgePoint(positions, a, b, 0, curved);
+      for (let s = 1; s <= steps; s++) {
+        const end = edgePoint(positions, a, b, s / steps, curved);
+        const length = Math.hypot(end[0] - start[0], end[1] - start[1], end[2] - start[2]);
+        segmentIndices.push(i);
+        vertices.push(...start, ...end);
+        colors.push(...color, ...color);
+        alpha.push(edgeAlpha, edgeAlpha);
+        distance.push(travelled, travelled + length);
+        travelled += length;
+        start = end;
       }
-    });
-    return { indices, segmentIndices, positions: p, colors, alpha, distance };
+    }
+    return {
+      indices,
+      segmentIndices,
+      positions: new Float32Array(vertices),
+      colors: new Float32Array(colors),
+      alpha: new Float32Array(alpha),
+      distance: new Float32Array(distance),
+    };
   });
   return { nodes, edges, visibleNodes, visibleEdges };
 }
@@ -117,7 +120,7 @@ export function edgePoint(
   b: number,
   t: number,
   curved: boolean,
-): number[] {
+): [number, number, number] {
   const dx = positions[b * 3]! - positions[a * 3]!,
     dy = positions[b * 3 + 1]! - positions[a * 3 + 1]!;
   const length = Math.hypot(dx, dy);
@@ -128,31 +131,20 @@ export function edgePoint(
     positions[a * 3 + 2]! + (positions[b * 3 + 2]! - positions[a * 3 + 2]!) * t,
   ];
 }
-export function validateData(data: SceneData): void {
-  const n = data.nodes,
-    e = data.edges;
+export function validateData({ nodes: n, edges: e }: SceneData): void {
+  const perNode = [n.ids, n.labels, n.kinds, n.weights, n.labelDetailOnly];
+  const perEdge = [e.source, e.target, e.kinds, e.styles, e.weight, e.families];
   if (
-    !Number.isSafeInteger(n.count) ||
-    n.count < 0 ||
-    !Number.isSafeInteger(e.count) ||
-    e.count < 0 ||
-    n.ids.length !== n.count ||
-    n.labels.length !== n.count ||
-    n.kinds.length !== n.count ||
     n.positions.length !== n.count * 3 ||
-    (n.weights !== undefined && n.weights.length !== n.count) ||
-    (n.labelDetailOnly !== undefined && n.labelDetailOnly.length !== n.count) ||
-    (e.families !== undefined && e.families.length !== e.count) ||
-    [e.source, e.target, e.kinds, e.styles, e.weight].some((a) => a.length !== e.count)
+    perNode.some((a) => a && a.length !== n.count) ||
+    perEdge.some((a) => a && a.length !== e.count)
   )
     throw new RangeError("Invalid scene buffer lengths");
   if (new Set(n.ids).size !== n.count) throw new RangeError("Node IDs must be unique");
-  for (let i = 0; i < n.count; i++) if (n.kinds[i]! > 4) throw new RangeError("Invalid node kind");
-  for (const p of n.positions)
-    if (!Number.isFinite(p)) throw new RangeError("Positions must be finite");
-  for (const weight of n.weights ?? [])
-    if (!Number.isFinite(weight) || weight <= 0)
-      throw new RangeError("Node weights must be positive and finite");
+  if (n.kinds.some((kind) => kind > 4)) throw new RangeError("Invalid node kind");
+  if (!n.positions.every(Number.isFinite)) throw new RangeError("Positions must be finite");
+  if (n.weights?.some((weight) => !Number.isFinite(weight) || weight <= 0))
+    throw new RangeError("Node weights must be positive and finite");
   for (let i = 0; i < e.count; i++)
     if (
       e.source[i]! >= n.count ||

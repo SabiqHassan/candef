@@ -15,7 +15,7 @@
     "review:gov-check": "tsx scripts/research/gov-row-check.ts",
     "check:gov-claims": "tsx pipeline/research/verify-gov-claims-cli.ts",
     "data:demo": "tsx pipeline/build-demo.ts && tsx pipeline/ingest/gov/ask/siteDataCli.ts --demo",
-    "data:research": "tsx pipeline/build-research.ts && tsx pipeline/ingest/gov/ask/siteDataCli.ts",
+    "data:research": "tsx pipeline/ingest/gov/ask/siteDataCli.ts && tsx pipeline/build-research.ts",
     "data:rollback": "tsx pipeline/rollback.ts",
     "candef": "tsx pipeline/cli/candef.ts",
     "build:research": "npm run data:research && npm run typecheck && vite build --mode research",
@@ -35,7 +35,8 @@
     "stress:build": "tsx bench/stress/build.ts",
     "test:stress": "playwright test -c tests/stress/playwright.config.ts",
     "verify": "npm run format:check && npm run lint && npm run typecheck && npm test && npm run build",
-    "leads:data": "tsx pipeline/ingest/gov/ask/siteDataCli.ts"
+    "leads:data": "tsx pipeline/ingest/gov/ask/siteDataCli.ts",
+    "leads:mcp": "tsx mcp/server.ts"
   },
   "dependencies": {
     "@fontsource/ibm-plex-mono": "^5.3.0",
@@ -50,6 +51,8 @@
   "devDependencies": {
     "@axe-core/playwright": "^4.13.0",
     "@eslint/js": "^9.39.5",
+    "@modelcontextprotocol/client": "^2.6.0",
+    "@modelcontextprotocol/server": "^2.6.0",
     "@playwright/test": "1.63.0",
     "@types/node": "^22.0.0",
     "@types/react": "^19.3.0",

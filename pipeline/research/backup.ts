@@ -1,16 +1,15 @@
 /**
- * Private, local-folder research-cache backup (D-15 / P-30). Plain backups retain the synchronous
- * API and side-by-side conflicts. Encrypted backups stream AES-256-GCM, authenticate paths, retain
- * previous ciphertext, and verify plaintext before publishing the manifest. No network or secrets
- * in metadata; the passphrase comes exclusively from CANDEF_BACKUP_PASSPHRASE.
+ * Private, local-folder research-cache backup (D-15 / P-30). Plain backups keep differing copies side
+ * by side. Encrypted backups use AES-256-GCM, authenticate paths, retain previous ciphertext, and
+ * verify plaintext before publishing the manifest. Files are read in chunks, so gigabyte datasets
+ * never sit in memory. No network or secrets in metadata; the passphrase comes exclusively from
+ * CANDEF_BACKUP_PASSPHRASE.
  */
 import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync } from "node:crypto";
 import {
   closeSync,
   constants,
   copyFileSync,
-  createReadStream,
-  createWriteStream,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -20,24 +19,14 @@ import {
   readSync,
   realpathSync,
   renameSync,
+  rmSync,
   statSync,
-  unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { Readable, Writable } from "node:stream";
-import { pipeline } from "node:stream/promises";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { z } from "zod";
 import { AuthoringError } from "./authoring";
 
-const MAGIC = Buffer.from("CANDEFB1");
-const CHECK = Buffer.from("CANDEF backup key check v1");
-const KDF = { kdf: "scrypt", N: 2 ** 15, r: 8, p: 1 } as const;
-const HASH = /^[0-9a-f]{64}$/;
-
-export interface BackupOptions {
-  encrypt?: boolean;
-  exclude?: string[];
-}
 export interface BackupResult {
   copied: number;
   unchanged: number;
@@ -46,38 +35,10 @@ export interface BackupResult {
   excluded: number;
   previous: string[];
 }
-interface ManifestFile {
-  path: string;
-  sha256: string;
-  bytes: number;
-  stored: string;
-  storedSha256: string;
-}
-interface Manifest {
-  generatedAt: string;
-  encrypted: boolean;
-  files: ManifestFile[];
-}
-export interface VerifyResult {
-  files: number;
-  ok: boolean;
-  missing: string[];
-  corrupt: string[];
-  decrypted: boolean;
-}
-export interface RestoreResult {
-  restored: number;
-  failed: string[];
-}
 
 const inside = (child: string, parent: string) => {
   const rel = relative(parent, child);
-  return (
-    rel === "" ||
-    (rel !== ".." &&
-      !rel.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) &&
-      !isAbsolute(rel))
-  );
+  return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 };
 
 /** Resolve existing ancestors too, so a junction cannot bypass the repository/cache guards. */
@@ -88,19 +49,17 @@ function physical(path: string): string {
   return parent === abs ? abs : join(physical(parent), relative(parent, abs));
 }
 
-function validPath(path: string, prefix = false): boolean {
-  const parts = (prefix && path.endsWith("/") ? path.slice(0, -1) : path).split("/");
-  return parts.every(
-    (p) =>
-      p.length > 0 &&
-      p !== "." &&
-      p !== ".." &&
-      !/[\\:<>"|?*]/.test(p) &&
-      ![...p].some((c) => c.charCodeAt(0) < 32) &&
-      !/[. ]$/.test(p) &&
-      !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(p),
-  );
-}
+/** A relative POSIX path that is safe on Windows too: no "..", reserved name or odd character. */
+const validPath = (path: string) =>
+  path
+    .split("/")
+    .every(
+      (p) =>
+        p !== "" &&
+        !/[\\:<>"|?*]|[. ]$/.test(p) &&
+        ![...p].some((c) => c < " ") &&
+        !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(p),
+    );
 
 /** Reject symlinks/junctions in stored and output paths, including metadata files. */
 function safeFile(root: string, rel: string): string {
@@ -108,115 +67,136 @@ function safeFile(root: string, rel: string): string {
   let path = root;
   for (const part of rel.split("/")) {
     path = join(path, part);
-    try {
-      if (lstatSync(path).isSymbolicLink())
-        throw new AuthoringError("backup paths must not contain symlinks");
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-    }
+    if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink())
+      throw new AuthoringError("backup paths must not contain symlinks");
   }
   return path;
 }
 
 function walk(dir: string, base = dir): string[] {
-  return readdirSync(dir).flatMap((name) => {
-    const abs = join(dir, name);
-    const stat = lstatSync(abs);
-    if (stat.isSymbolicLink() || (!stat.isDirectory() && !stat.isFile()))
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const abs = join(dir, entry.name);
+    if (entry.isDirectory()) return walk(abs, base);
+    if (!entry.isFile())
       throw new AuthoringError("cache must contain only regular files and directories");
-    return stat.isDirectory() ? walk(abs, base) : [relative(base, abs).replace(/\\/g, "/")];
+    return relative(base, abs).replaceAll("\\", "/");
   });
 }
 
-/** Bounded-memory hashing for the legacy synchronous plain API. */
-function hashSync(file: string): string {
+/** Hands a file, or the bytes from `start` to `end`, to `use` one chunk at a time. */
+function eachChunk(file: string, use: (chunk: Buffer) => void, start = 0, end = Infinity) {
   const fd = openSync(file, "r");
-  const hash = createHash("sha256");
-  const chunk = Buffer.alloc(64 * 1024);
+  const buffer = Buffer.alloc(1024 * 1024);
   try {
-    let n: number;
-    while ((n = readSync(fd, chunk, 0, chunk.length, null))) hash.update(chunk.subarray(0, n));
-    return hash.digest("hex");
+    for (let at = start; at < end;) {
+      const n = readSync(fd, buffer, 0, Math.min(buffer.length, end - at), at);
+      if (!n) break;
+      use(buffer.subarray(0, n));
+      at += n;
+    }
   } finally {
     closeSync(fd);
   }
 }
 
-function hashSink() {
-  const hash = createHash("sha256");
-  let bytes = 0;
-  return {
-    stream: new Writable({
-      write(chunk: Buffer, _encoding, done) {
-        hash.update(chunk);
-        bytes += chunk.length;
-        done();
-      },
-    }),
-    digest: () => ({ sha256: hash.digest("hex"), bytes }),
-  };
-}
-
-async function hashFile(file: string) {
-  const sink = hashSink();
-  await pipeline(createReadStream(file), sink.stream);
-  return sink.digest();
-}
-
-function tempFile(file: string): string {
-  return `${file}.tmp-${randomBytes(12).toString("hex")}`;
-}
-function removeTemp(file: string) {
-  if (existsSync(file)) unlinkSync(file);
-}
-function writeJson(file: string, value: unknown) {
-  const tmp = tempFile(file);
+/** Creates `file` from the chunks `feed` passes on. */
+function writeNew(file: string, feed: (write: (chunk: Buffer) => void) => void) {
+  const fd = openSync(file, "wx");
   try {
-    writeFileSync(tmp, JSON.stringify(value, null, 2), { flag: "wx" });
-    renameSync(tmp, file);
+    feed((chunk) => writeFileSync(fd, chunk));
   } finally {
-    removeTemp(tmp);
+    closeSync(fd);
   }
 }
 
-function readManifest(root: string, legacy = false): Manifest {
+/** SHA-256 and size of the chunks `feed` passes on. */
+function digest(feed: (use: (chunk: Buffer) => void) => void) {
+  const hash = createHash("sha256");
+  let bytes = 0;
+  feed((chunk) => {
+    hash.update(chunk);
+    bytes += chunk.length;
+  });
+  return { sha256: hash.digest("hex"), bytes };
+}
+type Digest = ReturnType<typeof digest>;
+
+const hashFile = (file: string) => digest((use) => eachChunk(file, use));
+const same = (a: Digest, b: Digest) => a.sha256 === b.sha256 && a.bytes === b.bytes;
+
+/** Puts `file` in place in one step; the temporary file never survives a failure. */
+function replaceFile(file: string, write: (tmp: string) => void) {
+  const tmp = `${file}.tmp-${randomBytes(12).toString("hex")}`;
   try {
-    const data = JSON.parse(readFileSync(safeFile(root, "manifest.json"), "utf8")) as Manifest;
-    if (!data || (!legacy && typeof data.encrypted !== "boolean") || !Array.isArray(data.files))
-      throw new Error();
-    const paths = new Set<string>();
-    const stored = new Set<string>();
-    for (const f of data.files) {
-      if (
-        !f ||
-        typeof f.path !== "string" ||
-        !validPath(f.path) ||
-        !HASH.test(f.sha256) ||
-        !Number.isSafeInteger(f.bytes) ||
-        f.bytes < 0 ||
-        paths.has(f.path)
-      )
-        throw new Error();
-      if (legacy && !data.encrypted && f.stored === undefined) {
-        f.stored = f.path;
-        f.storedSha256 = f.sha256;
-      }
-      if (
-        typeof f.stored !== "string" ||
-        !validPath(f.stored) ||
-        !HASH.test(f.storedSha256) ||
-        stored.has(f.stored) ||
-        (data.encrypted && f.stored !== `${f.path}.enc`)
-      )
-        throw new Error();
-      paths.add(f.path);
-      stored.add(f.stored);
+    write(tmp);
+    renameSync(tmp, file);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
+}
+
+const writeJson = (file: string, value: unknown) =>
+  replaceFile(file, (tmp) => writeFileSync(tmp, JSON.stringify(value, null, 2), { flag: "wx" }));
+
+const StoredPath = z.string().refine(validPath);
+const Sha256 = z.string().regex(/^[0-9a-f]{64}$/);
+const ManifestFile = z.object({
+  path: StoredPath,
+  sha256: Sha256,
+  bytes: z.int().nonnegative(),
+  stored: StoredPath,
+  storedSha256: Sha256,
+});
+type ManifestFile = z.infer<typeof ManifestFile>;
+const Manifest = z
+  .object({ encrypted: z.boolean(), files: z.array(ManifestFile) })
+  .refine(
+    ({ encrypted, files }) =>
+      new Set(files.map((f) => f.path)).size === files.length &&
+      new Set(files.map((f) => f.stored)).size === files.length &&
+      (!encrypted || files.every((f) => f.stored === `${f.path}.enc`)),
+  );
+
+/** Reads the manifest; the first plain backups had no `encrypted` flag and no stored names. */
+function readManifest(root: string, legacy = false): z.infer<typeof Manifest> {
+  try {
+    const data = JSON.parse(readFileSync(safeFile(root, "manifest.json"), "utf8"));
+    if (legacy) {
+      data.encrypted ??= false;
+      if (!data.encrypted)
+        for (const f of data.files)
+          if (f.stored === undefined) Object.assign(f, { stored: f.path, storedSha256: f.sha256 });
     }
-    return { ...data, encrypted: data.encrypted ?? false };
+    return Manifest.parse(data);
   } catch {
     throw new AuthoringError("backup manifest is missing or invalid");
   }
 }
+
+function writeManifest(root: string, encrypted: boolean, files: ManifestFile[]) {
+  const generatedAt = new Date().toISOString();
+  writeJson(safeFile(root, "manifest.json"), { generatedAt, encrypted, files });
+}
+
+// ---- Encryption -----------------------------------------------------------------------------
+
+const MAGIC = Buffer.from("CANDEFB1");
+const CHECK = Buffer.from("CANDEF backup key check v1");
+const IV_BYTES = 12;
+const TAG_BYTES = 16;
+const HEADER_BYTES = MAGIC.length + IV_BYTES;
+const KDF = { kdf: "scrypt", N: 2 ** 15, r: 8, p: 1 } as const;
+const KeyFile = z.object({
+  kdf: z.literal(KDF.kdf),
+  N: z.literal(KDF.N),
+  r: z.literal(KDF.r),
+  p: z.literal(KDF.p),
+  salt: z.string().regex(/^[0-9a-f]{32}$/),
+  check: z
+    .string()
+    .regex(/^[0-9a-f]+$/)
+    .length((IV_BYTES + CHECK.length + TAG_BYTES) * 2),
+});
 
 function passphrase(): string {
   const value = process.env.CANDEF_BACKUP_PASSPHRASE;
@@ -227,107 +207,91 @@ function passphrase(): string {
   return value;
 }
 
-/** A small authenticated key check is IV + ciphertext + tag, encoded as hex. */
-function keyMaterial(root: string, create: boolean): { key: Buffer; metadata?: unknown } {
+const deriveKey = (secret: string, salt: Buffer) =>
+  scryptSync(secret, salt, 32, { ...KDF, maxmem: 64 * 1024 * 1024 });
+
+/** A new key, and the metadata that later proves the passphrase: IV + encrypted check text + tag. */
+function createKey() {
+  const salt = randomBytes(16);
+  const key = deriveKey(passphrase(), salt);
+  const iv = randomBytes(IV_BYTES);
+  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  const check = Buffer.concat([iv, cipher.update(CHECK), cipher.final(), cipher.getAuthTag()]);
+  return { key, metadata: { ...KDF, salt: salt.toString("hex"), check: check.toString("hex") } };
+}
+
+function readKey(root: string): Buffer {
   const secret = passphrase();
   const file = safeFile(root, "backup-key.json");
-  if (!existsSync(file)) {
-    if (!create) throw new AuthoringError("backup-key.json is missing");
-    const salt = randomBytes(16);
-    const key = scryptSync(secret, salt, 32, { ...KDF, maxmem: 64 * 1024 * 1024 });
-    const iv = randomBytes(12);
-    const cipher = createCipheriv("aes-256-gcm", key, iv);
-    const check = Buffer.concat([iv, cipher.update(CHECK), cipher.final(), cipher.getAuthTag()]);
-    return { key, metadata: { ...KDF, salt: salt.toString("hex"), check: check.toString("hex") } };
-  }
+  if (!existsSync(file)) throw new AuthoringError("backup-key.json is missing");
   try {
-    const data = JSON.parse(readFileSync(file, "utf8"));
-    if (
-      data.kdf !== KDF.kdf ||
-      data.N !== KDF.N ||
-      data.r !== KDF.r ||
-      data.p !== KDF.p ||
-      !/^[0-9a-f]{32}$/.test(data.salt) ||
-      typeof data.check !== "string" ||
-      data.check.length !== (12 + CHECK.length + 16) * 2 ||
-      !/^[0-9a-f]+$/.test(data.check)
-    )
-      throw new Error();
-    const key = scryptSync(secret, Buffer.from(data.salt, "hex"), 32, {
-      ...KDF,
-      maxmem: 64 * 1024 * 1024,
-    });
-    const check = Buffer.from(data.check, "hex");
-    const decipher = createDecipheriv("aes-256-gcm", key, check.subarray(0, 12));
-    decipher.setAuthTag(check.subarray(-16));
-    if (!Buffer.concat([decipher.update(check.subarray(12, -16)), decipher.final()]).equals(CHECK))
-      throw new Error();
-    return { key };
+    const { salt, check } = KeyFile.parse(JSON.parse(readFileSync(file, "utf8")));
+    const key = deriveKey(secret, Buffer.from(salt, "hex"));
+    const sealed = Buffer.from(check, "hex");
+    const decipher = createDecipheriv("aes-256-gcm", key, sealed.subarray(0, IV_BYTES));
+    decipher.setAuthTag(sealed.subarray(-TAG_BYTES));
+    const text = decipher.update(sealed.subarray(IV_BYTES, -TAG_BYTES));
+    if (!Buffer.concat([text, decipher.final()]).equals(CHECK)) throw new Error();
+    return key;
   } catch {
     throw new AuthoringError("wrong backup passphrase or invalid backup-key.json");
   }
 }
 
-function decipherFor(file: string, rel: string, key: Buffer) {
-  const size = statSync(file).size;
-  if (size < 36) throw new AuthoringError("invalid encrypted backup file");
-  const fd = openSync(file, "r");
-  const header = Buffer.alloc(20);
-  const tag = Buffer.alloc(16);
-  try {
-    if (
-      readSync(fd, header, 0, 20, 0) !== 20 ||
-      readSync(fd, tag, 0, 16, size - 16) !== 16 ||
-      !header.subarray(0, 8).equals(MAGIC)
-    )
-      throw new AuthoringError("invalid encrypted backup file");
-  } finally {
-    closeSync(fd);
-  }
-  const decipher = createDecipheriv("aes-256-gcm", key, header.subarray(8));
-  decipher.setAAD(Buffer.from(rel, "utf8"));
-  decipher.setAuthTag(tag);
-  return { decipher, size };
+/** Encrypted files are magic + IV + ciphertext + tag; the tag also covers the relative path. */
+function encryptFile(src: string, dest: string, rel: string, key: Buffer) {
+  const iv = randomBytes(IV_BYTES);
+  const cipher = createCipheriv("aes-256-gcm", key, iv).setAAD(Buffer.from(rel));
+  writeNew(dest, (write) => {
+    write(Buffer.concat([MAGIC, iv]));
+    eachChunk(src, (chunk) => write(cipher.update(chunk)));
+    write(Buffer.concat([cipher.final(), cipher.getAuthTag()]));
+  });
 }
 
-async function decryptHash(file: string, rel: string, key: Buffer) {
-  const { decipher, size } = decipherFor(file, rel, key);
-  const sink = hashSink();
-  // An empty plaintext has no ciphertext; an empty stream still authenticates its tag.
-  const input =
-    size === 36 ? Readable.from([]) : createReadStream(file, { start: 20, end: size - 17 });
-  await pipeline(input, decipher, sink.stream);
-  return sink.digest();
+/** Passes on a stored file's plaintext, and throws at the end if it is not authentic. */
+function readPlain(
+  file: string,
+  rel: string,
+  key: Buffer | undefined,
+  use: (chunk: Buffer) => void,
+) {
+  if (!key) return eachChunk(file, use);
+  const end = statSync(file).size - TAG_BYTES;
+  const edges: Buffer[] = [];
+  const keep = (chunk: Buffer) => edges.push(Buffer.from(chunk));
+  eachChunk(file, keep, 0, HEADER_BYTES);
+  eachChunk(file, keep, Math.max(end, 0));
+  const [header, tag] = edges;
+  if (end < HEADER_BYTES || !header!.subarray(0, MAGIC.length).equals(MAGIC))
+    throw new AuthoringError("invalid encrypted backup file");
+  const decipher = createDecipheriv("aes-256-gcm", key, header!.subarray(MAGIC.length));
+  decipher.setAAD(Buffer.from(rel)).setAuthTag(tag!);
+  eachChunk(file, (chunk) => use(decipher.update(chunk)), HEADER_BYTES, end);
+  use(decipher.final());
 }
 
-async function encryptFile(src: string, dest: string, rel: string, key: Buffer) {
-  const iv = randomBytes(12);
-  const cipher = createCipheriv("aes-256-gcm", key, iv);
-  cipher.setAAD(Buffer.from(rel, "utf8"));
-  // Header and tag are tiny; the payload always travels through streams.
-  writeFileSync(dest, Buffer.concat([MAGIC, iv]), { flag: "wx" });
-  await pipeline(createReadStream(src), cipher, createWriteStream(dest, { flags: "a" }));
-  writeFileSync(dest, cipher.getAuthTag(), { flag: "a" });
-}
+/** Whether a stored file decrypts to exactly this content. */
+const holds = (file: string, rel: string, key: Buffer | undefined, content: Digest) =>
+  same(
+    digest((use) => readPlain(file, rel, key, use)),
+    content,
+  );
+
+// ---- Commands -------------------------------------------------------------------------------
 
 export function backupCache(cacheDir: string, targetDir: string, repoRoot: string): BackupResult;
 export function backupCache(
   cacheDir: string,
   targetDir: string,
   repoRoot: string,
-  options: BackupOptions & { encrypt: true },
-): Promise<BackupResult>;
-export function backupCache(
-  cacheDir: string,
-  targetDir: string,
-  repoRoot: string,
-  options: BackupOptions,
+  options: { encrypt?: boolean; exclude?: string[] },
 ): BackupResult | Promise<BackupResult>;
 export function backupCache(
   cacheDir: string,
   targetDir: string,
   repoRoot: string,
-  options: BackupOptions = {},
+  { encrypt = false, exclude = [] }: { encrypt?: boolean; exclude?: string[] } = {},
 ): BackupResult | Promise<BackupResult> {
   const cache = physical(cacheDir);
   const target = physical(targetDir);
@@ -339,25 +303,22 @@ export function backupCache(
   if (inside(target, cache) || inside(cache, target))
     throw new AuthoringError("the backup must not overlap the cache itself");
   if (!existsSync(cache)) throw new AuthoringError(`no cache at ${cache}`);
-  for (const prefix of options.exclude ?? [])
-    if (!validPath(prefix, true))
-      throw new AuthoringError("--exclude must be a relative POSIX path prefix");
+  if (!exclude.every((prefix) => validPath(prefix.replace(/\/$/, ""))))
+    throw new AuthoringError("--exclude must be a relative POSIX path prefix");
   const all = walk(cache);
-  const files = all.filter(
-    (rel) => !(options.exclude ?? []).some((prefix) => rel.startsWith(prefix)),
-  );
+  const files = all.filter((rel) => !exclude.some((prefix) => rel.startsWith(prefix)));
   for (const rel of files) {
-    if (!validPath(rel) || ["manifest.json", "backup-key.json"].includes(rel.split("/")[0]!))
+    if (!validPath(rel) || /^(manifest|backup-key)\.json(\/|$)/.test(rel))
       throw new AuthoringError("cache contains an unsafe or reserved backup path");
-    const dest = safeFile(target, options.encrypt ? `${rel}.enc` : rel);
-    if (inside(dest, repo))
+    if (inside(safeFile(target, encrypt ? `${rel}.enc` : rel), repo))
       throw new AuthoringError("the backup must not write files inside the repository");
   }
-  const manifestFile = safeFile(target, "manifest.json");
-  const previous = existsSync(manifestFile) ? readManifest(target, true) : undefined;
-  if (previous && previous.encrypted !== !!options.encrypt)
+  const old = existsSync(safeFile(target, "manifest.json"))
+    ? readManifest(target, true)
+    : undefined;
+  if (old && old.encrypted !== encrypt)
     throw new AuthoringError("cannot mix encrypted and plain backups in one destination");
-  if (!options.encrypt && existsSync(safeFile(target, "backup-key.json")))
+  if (!encrypt && existsSync(safeFile(target, "backup-key.json")))
     throw new AuthoringError("cannot write a plain backup into an encrypted destination");
   const result: BackupResult = {
     copied: 0,
@@ -367,43 +328,40 @@ export function backupCache(
     excluded: all.length - files.length,
     previous: [],
   };
-  if (options.encrypt) return encryptedBackup(cache, target, files, previous, result);
-  const manifest: ManifestFile[] = [];
-  for (const rel of files) {
+  return encrypt
+    ? encryptedBackup(cache, target, files, old?.files, result)
+    : plainBackup(cache, target, files, result);
+}
+
+function plainBackup(cache: string, target: string, files: string[], result: BackupResult) {
+  const manifest = files.map((rel): ManifestFile => {
     const src = join(cache, rel);
-    const hash = hashSync(src);
+    const plain = hashFile(src);
+    /** Whether a stored file has this content; undefined when there is no such file. */
+    const matches = (name: string) => {
+      const file = safeFile(target, name);
+      return existsSync(file) ? hashFile(file).sha256 === plain.sha256 : undefined;
+    };
     let stored = rel;
-    let dest = safeFile(target, stored);
-    if (existsSync(dest) && hashSync(dest) !== hash) {
-      stored = `${rel}.conflict-${hash.slice(0, 8)}`;
-      dest = safeFile(target, stored);
+    let present = matches(stored);
+    if (present) result.unchanged++;
+    if (present === false) {
+      stored = `${rel}.conflict-${plain.sha256.slice(0, 8)}`;
       result.conflicts.push(rel);
+      present = matches(stored);
+      if (present === false) throw new AuthoringError(`conflict copy of ${rel} already differs`);
     }
-    if (existsSync(dest)) {
-      if (hashSync(dest) !== hash)
-        throw new AuthoringError(`conflict copy of ${rel} already differs`);
-      // Preserve the legacy conflict counters (existing conflict copies are not unchanged originals).
-      if (stored === rel) result.unchanged++;
-    } else {
+    if (!present) {
+      const dest = safeFile(target, stored);
       mkdirSync(dirname(dest), { recursive: true });
       copyFileSync(src, dest, constants.COPYFILE_EXCL);
-      if (hashSync(dest) !== hash) throw new AuthoringError(`copy of ${rel} failed verification`);
+      if (!matches(stored)) throw new AuthoringError(`copy of ${rel} failed verification`);
       result.copied++;
     }
-    manifest.push({
-      path: rel,
-      sha256: hash,
-      bytes: statSync(src).size,
-      stored,
-      storedSha256: hash,
-    });
-  }
-  mkdirSync(target, { recursive: true });
-  writeJson(manifestFile, {
-    generatedAt: new Date().toISOString(),
-    encrypted: false,
-    files: manifest,
+    return { path: rel, ...plain, stored, storedSha256: plain.sha256 };
   });
+  mkdirSync(target, { recursive: true });
+  writeManifest(target, false, manifest);
   return result;
 }
 
@@ -411,113 +369,88 @@ async function encryptedBackup(
   cache: string,
   target: string,
   files: string[],
-  old: Manifest | undefined,
+  old: ManifestFile[] | undefined,
   result: BackupResult,
 ): Promise<BackupResult> {
   // Authenticate before mkdir, temporary writes, renames, or metadata changes.
-  const { key, metadata } = keyMaterial(target, !old);
+  const created =
+    !old && !existsSync(safeFile(target, "backup-key.json")) ? createKey() : undefined;
+  const key = created?.key ?? readKey(target);
   mkdirSync(target, { recursive: true });
-  if (metadata) writeJson(safeFile(target, "backup-key.json"), metadata);
-  const manifest: ManifestFile[] = [];
-  for (const rel of files) {
+  if (created) writeJson(safeFile(target, "backup-key.json"), created.metadata);
+  const known = new Map(old?.map((f) => [f.path, f]));
+  const manifest = files.map((rel): ManifestFile => {
     const src = join(cache, rel);
-    const plain = await hashFile(src);
+    const plain = hashFile(src);
     const stored = `${rel}.enc`;
     const dest = safeFile(target, stored);
-    const prior = old?.files.find((f) => f.path === rel);
-    if (
-      prior?.sha256 === plain.sha256 &&
-      existsSync(dest) &&
-      (await hashFile(dest)).sha256 === prior.storedSha256
-    ) {
-      const verified = await decryptHash(dest, rel, key);
-      if (verified.sha256 !== plain.sha256 || verified.bytes !== plain.bytes)
+    const verify = (file: string) => {
+      if (!holds(file, rel, key, plain))
         throw new AuthoringError(`encrypted copy of ${rel} failed verification`);
-      manifest.push({ ...prior, bytes: plain.bytes });
+    };
+    const present = existsSync(dest) ? hashFile(dest).sha256 : undefined;
+    const prior = known.get(rel);
+    if (present && prior?.sha256 === plain.sha256 && prior.storedSha256 === present) {
+      verify(dest);
       result.unchanged++;
-      continue;
+      return { ...prior, bytes: plain.bytes };
     }
     mkdirSync(dirname(dest), { recursive: true });
-    const tmp = tempFile(dest);
-    try {
-      await encryptFile(src, tmp, rel, key);
-      const verified = await decryptHash(tmp, rel, key);
-      if (verified.sha256 !== plain.sha256 || verified.bytes !== plain.bytes)
-        throw new AuthoringError(`encrypted copy of ${rel} failed verification`);
-      const storedSha256 = (await hashFile(tmp)).sha256;
-      if (existsSync(dest)) {
-        const oldHash = (await hashFile(dest)).sha256;
-        // Use the previous plaintext hash when known; unknown ciphertext is named by its stored hash.
-        let previous = `${stored}.prev-${(prior?.sha256 ?? oldHash).slice(0, 8)}`;
-        if (existsSync(safeFile(target, previous)))
-          previous += `-${randomBytes(8).toString("hex")}`;
-        renameSync(dest, safeFile(target, previous));
-        result.previous.push(previous);
-      }
-      renameSync(tmp, dest);
-      manifest.push({ path: rel, ...plain, stored, storedSha256 });
-      result.copied++;
-    } finally {
-      removeTemp(tmp);
-    }
-  }
-  writeJson(safeFile(target, "manifest.json"), {
-    generatedAt: new Date().toISOString(),
-    encrypted: true,
-    files: manifest,
+    let storedSha256 = "";
+    replaceFile(dest, (tmp) => {
+      encryptFile(src, tmp, rel, key);
+      verify(tmp);
+      storedSha256 = hashFile(tmp).sha256;
+      if (!present) return;
+      // Use the previous plaintext hash when known; unknown ciphertext is named by its stored hash.
+      let previous = `${stored}.prev-${(prior?.sha256 ?? present).slice(0, 8)}`;
+      if (existsSync(safeFile(target, previous))) previous += `-${randomBytes(8).toString("hex")}`;
+      renameSync(dest, safeFile(target, previous));
+      result.previous.push(previous);
+    });
+    result.copied++;
+    return { path: rel, ...plain, stored, storedSha256 };
   });
+  writeManifest(target, true, manifest);
   return result;
 }
 
-export async function verifyBackup(fromDir: string): Promise<VerifyResult> {
+export async function verifyBackup(fromDir: string) {
   const root = physical(fromDir);
-  const manifest = readManifest(root);
+  const { encrypted, files } = readManifest(root);
   const key =
-    manifest.encrypted && process.env.CANDEF_BACKUP_PASSPHRASE !== undefined
-      ? keyMaterial(root, false).key
-      : undefined;
-  const result: VerifyResult = {
-    files: manifest.files.length,
-    ok: true,
-    missing: [],
-    corrupt: [],
-    decrypted: !!key,
-  };
-  for (const f of manifest.files) {
+    encrypted && process.env.CANDEF_BACKUP_PASSPHRASE !== undefined ? readKey(root) : undefined;
+  const missing: string[] = [];
+  const corrupt: string[] = [];
+  for (const f of files) {
     try {
       const file = safeFile(root, f.stored);
       if (!existsSync(file)) {
-        result.missing.push(f.path);
+        missing.push(f.path);
         continue;
       }
-      const stored = await hashFile(file);
-      if (stored.sha256 !== f.storedSha256) throw new Error();
-      if (key) {
-        const plain = await decryptHash(file, f.path, key);
-        if (plain.sha256 !== f.sha256 || plain.bytes !== f.bytes) throw new Error();
-      } else if (!manifest.encrypted && (stored.sha256 !== f.sha256 || stored.bytes !== f.bytes))
-        throw new Error();
+      // Without the passphrase, only the stored bytes of an encrypted backup can be checked.
+      const intact =
+        hashFile(file).sha256 === f.storedSha256 &&
+        ((encrypted && !key) || holds(file, f.path, key, f));
+      if (!intact) corrupt.push(f.path);
     } catch {
-      result.corrupt.push(f.path);
+      corrupt.push(f.path);
     }
   }
-  result.ok = !result.missing.length && !result.corrupt.length;
-  return result;
+  const ok = !missing.length && !corrupt.length;
+  return { files: files.length, ok, missing, corrupt, decrypted: !!key };
 }
 
-export async function restoreCache(
-  fromDir: string,
-  toDir: string,
-  repoRoot: string,
-): Promise<RestoreResult> {
+export async function restoreCache(fromDir: string, toDir: string, repoRoot: string) {
   const root = physical(fromDir);
   const target = physical(toDir);
   const repo = physical(repoRoot);
   // The exception must be the actual named research-cache, not another path resolving through a link.
-  const ownCache = resolve(repoRoot, "research-cache");
   if (
     inside(target, repo) &&
-    (resolve(toDir) !== ownCache || target !== resolve(repo, "research-cache"))
+    (resolve(toDir) !== resolve(repoRoot, "research-cache") ||
+      target !== join(repo, "research-cache"))
   )
     throw new AuthoringError(
       "restore must be outside the repository, except its empty research-cache",
@@ -526,39 +459,25 @@ export async function restoreCache(
     throw new AuthoringError("restore must not overlap the backup");
   if (existsSync(target) && (!statSync(target).isDirectory() || readdirSync(target).length))
     throw new AuthoringError("restore destination must be empty or missing");
-  const manifest = readManifest(root);
-  const key = manifest.encrypted ? keyMaterial(root, false).key : undefined;
+  const { encrypted, files } = readManifest(root);
+  const key = encrypted ? readKey(root) : undefined;
   // Preflight all output paths before creating anything.
-  for (const f of manifest.files) safeFile(target, f.path);
+  for (const f of files) safeFile(target, f.path);
   mkdirSync(target, { recursive: true });
-  const result: RestoreResult = { restored: 0, failed: [] };
-  for (const f of manifest.files) {
-    const dest = safeFile(target, f.path);
-    const tmp = tempFile(dest);
+  const failed: string[] = [];
+  for (const f of files) {
     try {
+      const dest = safeFile(target, f.path);
       const src = safeFile(root, f.stored);
-      if ((await hashFile(src)).sha256 !== f.storedSha256) throw new Error();
+      if (hashFile(src).sha256 !== f.storedSha256) throw new Error();
       mkdirSync(dirname(dest), { recursive: true });
-      if (key) {
-        const { decipher, size } = decipherFor(src, f.path, key);
-        await pipeline(
-          size === 36 ? Readable.from([]) : createReadStream(src, { start: 20, end: size - 17 }),
-          decipher,
-          createWriteStream(tmp, { flags: "wx" }),
-        );
-      } else {
-        await pipeline(createReadStream(src), createWriteStream(tmp, { flags: "wx" }));
-      }
-      const plain = await hashFile(tmp);
-      if (plain.sha256 !== f.sha256 || plain.bytes !== f.bytes || existsSync(dest))
-        throw new Error();
-      renameSync(tmp, dest);
-      result.restored++;
+      replaceFile(dest, (tmp) => {
+        writeNew(tmp, (write) => readPlain(src, f.path, key, write));
+        if (!same(hashFile(tmp), f) || existsSync(dest)) throw new Error();
+      });
     } catch {
-      result.failed.push(f.path);
-    } finally {
-      removeTemp(tmp);
+      failed.push(f.path);
     }
   }
-  return result;
+  return { restored: files.length - failed.length, failed };
 }

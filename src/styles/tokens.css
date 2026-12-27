@@ -13,7 +13,6 @@
   --text: #e3e9ef;
   --text-2: #a7b4c1;
   --text-muted: #8391a0; /* 5.1:1 on the lightest surface (was #6f7d8b, 3.9:1) */
-  --text-faint: #4d5a67;
 
   /* Accent: selection and focus only */
   --accent: #8fc3ea;
@@ -63,7 +62,5 @@
   --radius-sm: 4px;
   --radius-md: 6px;
   --topbar-h: 48px;
-  --directory-w: 320px;
-  --panel-w: 400px;
   --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
 }

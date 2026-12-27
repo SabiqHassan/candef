@@ -1,11 +1,13 @@
+import { z } from "zod";
 import { businessNumberRoot, isConsortiumName, nameKeys, postalFsa } from "../../research/names";
 
-export interface IndexEntity {
-  orgId: string;
-  names: string[];
-  businessNumbers: string[];
-  postalFsas: string[];
-}
+export const IndexEntity = z.object({
+  orgId: z.string().refine((id) => id.trim()),
+  names: z.array(z.string()),
+  businessNumbers: z.array(z.string()),
+  postalFsas: z.array(z.string()),
+});
+export type IndexEntity = z.infer<typeof IndexEntity>;
 export type MatchStatus = "confirmed" | "ambiguous" | "no_match" | "consortium";
 export interface MatchResult {
   status: MatchStatus;
@@ -79,7 +81,7 @@ export function assertNegativeControl(
   }
 }
 
-/** Shared counting for batch tests and the CLI's incremental magnitude accumulator. */
+/** How many rows point at each organization, whether confirmed or only a candidate. */
 export function countMagnitude(result: MatchResult, counts: Map<string, number>): void {
   if (result.status !== "confirmed" && result.status !== "ambiguous") return;
   for (const id of new Set(result.orgId ? [result.orgId, ...result.candidates] : result.candidates))
@@ -94,13 +96,4 @@ export function assertMagnitudeCounts(
   for (const [id, count] of counts)
     if (count > maxPerOrg)
       throw new Error(`Magnitude gate failed: ${id} has ${count} rows (maximum ${maxPerOrg})`);
-}
-export function assertMagnitude(
-  results: Iterable<MatchResult>,
-  totalRows: number,
-  maxPerOrg?: number,
-): void {
-  const counts = new Map<string, number>();
-  for (const result of results) countMagnitude(result, counts);
-  assertMagnitudeCounts(counts, totalRows, maxPerOrg);
 }

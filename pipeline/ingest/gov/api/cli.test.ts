@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { columnsFor } from "./rows";
+import { sourceColumns } from "../tbs";
 import { main } from "../api-cli";
 
 vi.mock("./client", async (importOriginal) => {
@@ -32,7 +32,7 @@ vi.mock("./client", async (importOriginal) => {
           contact_email: "forbidden@example.invalid",
         }));
         return {
-          fields: [...columnsFor("contracts"), "_id"].map((id) => ({ id, type: "text" })),
+          fields: [...sourceColumns.contracts, "_id"].map((id) => ({ id, type: "text" })),
           total: 2,
           records:
             options.limit === 0

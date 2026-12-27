@@ -1,64 +1,58 @@
-export interface LabelCandidate {
-  index: number;
+export interface Rect {
   x: number;
   y: number;
   width: number;
   height: number;
+}
+export const inside = (x: number, y: number, r: Rect) =>
+  x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height;
+export interface LabelCandidate extends Rect {
+  index: number;
   priority: number;
   weight: number;
   related: boolean;
   /** Fallback x (label left of its node), tried when `x` collides or runs off the viewport. */
   altX?: number;
 }
+/** Whether a box, with its left edge at `x`, lies inside `area` and overlaps none of the others. */
+export const fits = (x: number, box: Rect, area: Rect, others: readonly Rect[]) =>
+  x >= area.x &&
+  box.y >= area.y &&
+  x + box.width <= area.x + area.width &&
+  box.y + box.height <= area.y + area.height &&
+  !others.some(
+    (o) =>
+      x < o.x + o.width &&
+      x + box.width > o.x &&
+      box.y < o.y + o.height &&
+      box.y + box.height > o.y,
+  );
 /**
- * A bounded grid; only accepted labels enter it. Related overflow includes budget/collision/offscreen
- * rejections. Accepted labels carry the x actually used (`x`, else `altX`).
+ * Places labels in `area` by priority, then weight, each where it overlaps no reserved box and no
+ * label placed before it. Related overflow includes budget/collision/offscreen rejections. Accepted
+ * labels carry the x actually used (`x`, else `altX`).
  */
 export function placeLabels(
   candidates: readonly LabelCandidate[],
   budget: number,
-  width: number,
-  height: number,
+  area: Rect,
+  reserved: readonly Rect[] = [],
 ) {
-  const labels: LabelCandidate[] = [],
-    grid = new Map<string, LabelCandidate[]>();
-  const cells = (c: LabelCandidate) => {
-    const keys: string[] = [];
-    for (let x = Math.floor(c.x / 64); x <= Math.floor((c.x + c.width) / 64); x++)
-      for (let y = Math.floor(c.y / 24); y <= Math.floor((c.y + c.height) / 24); y++)
-        keys.push(`${x}:${y}`);
-    return keys;
-  };
+  const labels: LabelCandidate[] = [];
+  const taken = [...reserved];
   let overflow = 0;
-  for (const c of [...candidates].sort(
+  const ordered = [...candidates].sort(
     (a, b) => a.priority - b.priority || b.weight - a.weight || a.index - b.index,
-  )) {
-    const fits = (x: number) => {
-      if (x < 0 || c.y < 0 || x + c.width > width || c.y + c.height > height) return null;
-      const at = { ...c, x };
-      const collision = cells(at).some((key) =>
-        (grid.get(key) || []).some(
-          (o) =>
-            at.x < o.x + o.width &&
-            at.x + at.width > o.x &&
-            at.y < o.y + o.height &&
-            at.y + at.height > o.y,
-        ),
-      );
-      return collision ? null : at;
-    };
-    const placed =
-      labels.length < budget ? (fits(c.x) ?? (c.altX === undefined ? null : fits(c.altX))) : null;
-    if (!placed) {
-      if (c.related) overflow++;
-      continue;
-    }
-    labels.push(placed);
-    for (const key of cells(placed)) {
-      const list = grid.get(key) || [];
-      list.push(placed);
-      grid.set(key, list);
-    }
+  );
+  for (const c of ordered) {
+    const x =
+      labels.length < budget
+        ? [c.x, c.altX ?? c.x].find((x) => fits(x, c, area, taken))
+        : undefined;
+    if (x !== undefined) {
+      labels.push({ ...c, x });
+      taken.push(labels.at(-1)!);
+    } else if (c.related) overflow++;
   }
   return { labels, overflow };
 }

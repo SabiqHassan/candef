@@ -367,7 +367,8 @@ test.describe("phone", () => {
   test.use({ viewport: { width: 390, height: 844 } });
   test("phone list view load", async ({ page }) => {
     const w0 = Date.now();
-    await page.goto("/");
+    // Phones open the 2D map; the list has its own address.
+    await page.goto("/?view=list");
     await expect(page.locator("table tbody tr").first()).toBeVisible({ timeout: 60_000 });
     results.phoneListLoad = {
       readyMs: Date.now() - w0,

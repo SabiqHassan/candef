@@ -12,6 +12,7 @@ export default tseslint.config(
       ".stress/**",
       ".preview/**",
       "dist-stress/**",
+      "pages-dist/**",
       "tests/**/artifacts/**",
       // Local caches and the UX-review demo build (gitignored): generated code, never linted.
       "research-cache/**",
@@ -22,9 +23,12 @@ export default tseslint.config(
   {
     files: ["src/**/*.{ts,tsx}"],
     plugins: { "react-hooks": reactHooks },
-    rules: {
-      ...reactHooks.configs.recommended.rules,
-    },
+    rules: reactHooks.configs.recommended.rules,
+  },
+  {
+    // Plain Node build scripts.
+    files: ["scripts/**/*.mjs"],
+    languageOptions: { globals: { process: "readonly", console: "readonly" } },
   },
   {
     // The renderer engine must stay framework-agnostic (ARCHITECTURE §4).

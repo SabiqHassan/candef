@@ -50,17 +50,14 @@
   padding: 6px 10px;
   border-radius: var(--radius-sm);
 }
-.topnav a:hover {
+.topnav a:hover,
+.topnav a.active {
   color: var(--text);
   text-decoration: none;
   background: var(--surface-2);
 }
 .nav-short {
   display: none;
-}
-.topnav a.active {
-  color: var(--text);
-  background: var(--surface-2);
 }
 
 .demo-banner {
@@ -104,10 +101,6 @@
 .boot-action:hover {
   border-color: var(--accent);
 }
-.boot-dev {
-  font-size: 12px;
-  color: var(--text-muted);
-}
 
 .page {
   height: 100%;
@@ -142,7 +135,6 @@
     display: inline;
   }
   .demo-banner {
-    margin: 0 0 0 auto;
     padding: 2px 8px;
     white-space: nowrap;
   }
@@ -158,4 +150,43 @@
 /* Local preview (simulated approvals, task 7): never mistaken for published data. */
 .preview-banner strong {
   color: var(--state-unconfirmed);
+}
+
+/* Printing (and saving as PDF): the whole page on white paper, not the visible part of a dark one. */
+@media print {
+  :root {
+    --ink: #fff;
+    --surface-1: #fff;
+    --surface-2: #fff;
+    --surface-3: #fff;
+    --surface-glass: #fff;
+    --line: #c9ced4;
+    --line-strong: #a3abb4;
+    --text: #111;
+    --text-2: #333;
+    --text-muted: #555;
+    --accent: #174a73;
+    --state-verified: #111;
+    --state-unconfirmed: #7a5200;
+    --state-disputed: #8a3417;
+    --state-missing: #555;
+    --demo: #6b3f80;
+  }
+  html,
+  body,
+  #root,
+  .shell,
+  .main,
+  .page {
+    display: block;
+    height: auto;
+    overflow: visible;
+  }
+  .page {
+    padding: 0;
+  }
+  .topnav,
+  .skip-link {
+    display: none;
+  }
 }

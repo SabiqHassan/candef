@@ -1,213 +1,193 @@
 import { useMemo, useState } from "react";
-import { Maximize2, X } from "lucide-react";
+import { Maximize2 } from "lucide-react";
 import { useData } from "../../app/DataContext";
-import { coInvestors, compareNames, institutionLabel, sectorExposure } from "../../domain";
-import { formatAmount } from "../../domain/format";
+import {
+  coInvestors,
+  compareNames,
+  institutionLabel,
+  sectorExposure,
+  type SnapshotIndex,
+} from "../../domain";
 import type { OrgView } from "../../domain/schema/snapshot";
-import { DemoTag, EvidenceChips, FactValue } from "../../ui/provenance";
+import { companyNoun, HeadquartersRow } from "../../ui/facts";
+import { DemoTag, EvidenceChips } from "../../ui/provenance";
 import type { Lens } from "./explorerState";
+import { AgreementCounts, Badge, OrgLink, Panel, Section } from "./Panel";
 import styles from "./explorer.module.css";
 
 interface Props {
   org: OrgView;
   lens: Lens;
-  onClose: () => void;
-  onSelect: (id: string) => void;
-  onFrame: () => void;
+  /** Absent when there is nothing to frame (list view, or no drawn relationships). */
+  onFrame?: () => void;
 }
 
-export function InstitutionPanel({ org, lens, onClose, onSelect, onFrame }: Props) {
+export function InstitutionPanel({ org, lens, onFrame }: Props) {
   const ix = useData();
-  const [compare, setCompare] = useState<string | null>(null);
-  const portfolio = useMemo(
-    () =>
-      [...(ix.portfolio.get(org.id) ?? [])]
-        .map((id) => ix.org.get(id)!)
-        .filter(Boolean)
-        .sort((a, b) => compareNames(a.name, b.name)),
-    [ix, org.id],
-  );
-  const co = useMemo(() => coInvestors(ix, org.id).slice(0, 8), [ix, org.id]);
-  const agreements = ix.agreementsByOrg.get(org.id) ?? [];
-  const contracts = agreements.filter(
-    (g) => g.family === "procurement" && g.counterpartyId === org.id,
-  );
-  const grants = agreements.filter(
-    (g) => g.family === "grant_contribution" && g.counterpartyId === org.id,
-  );
-  const otherTransfers = agreements.filter(
-    (g) => g.family === "other_transfer" && g.counterpartyId === org.id,
-  );
-  const relatedCompanies =
-    lens === "capital"
-      ? portfolio.map((p) => p.id)
-      : [...new Set(agreements.flatMap((g) => g.attributions.map((a) => a.orgId)))];
-  const exposure = sectorExposure(ix, relatedCompanies);
+  // Kept here, not in Portfolio: an open comparison survives a look at another lens.
+  const [compared, setCompared] = useState<string | null>(null);
   const funds = ix.snap.organizations.filter((o) => o.managedBy === org.id);
-  const compareWith = compare ? co.find((c) => c.id === compare) : undefined;
-  const sumCad = (list: typeof contracts) =>
-    list.reduce(
-      (s, g) =>
-        s +
-        (g.currentValue?.currency === "CAD" && g.currentValue.amount
-          ? Number(g.currentValue.amount)
-          : 0),
-      0,
-    );
-
   return (
-    <div className={styles.card}>
-      <header className={styles.cardHead}>
-        <div className={styles.cardTitle}>
-          <h2>{org.name}</h2>
-          <div className={styles.badges}>
-            {org.isDemo && !ix.snap.meta.preview && <DemoTag />}
-            <span className={styles.badge}>{institutionLabel(org)}</span>
-            <span className={styles.badge}>Contextual entity</span>
-          </div>
+    <Panel
+      title={org.name}
+      subtitle={
+        <div className={styles.badges}>
+          <DemoTag org={org} />
+          <Badge>{institutionLabel(org)}</Badge>
+          <Badge>Contextual entity</Badge>
         </div>
-        <button className={styles.iconBtn} aria-label="Close details" onClick={onClose}>
-          <X size={16} />
-        </button>
-      </header>
-      <div className={styles.cardBody}>
-        <dl className={styles.facts}>
-          <dt>Headquarters</dt>
-          <dd>
-            <FactValue
-              fact={org.hq}
-              render={(h) =>
-                [h.city, h.province, h.country === "CA" ? "Canada" : h.country]
-                  .filter(Boolean)
-                  .join(", ")
-              }
-            />
-          </dd>
-          {funds.length > 0 && (
-            <>
-              <dt>Funds</dt>
-              <dd>
-                {funds.map((f) => f.name).join("; ")}{" "}
-                <EvidenceChips assertionIds={funds.flatMap((f) => f.managedByAssertionIds ?? [])} />
-              </dd>
-            </>
-          )}
-        </dl>
-
-        {lens === "capital" && (
+      }
+      closeLabel="Close details"
+      footer={
+        onFrame && (
+          <button className={styles.secondary} onClick={onFrame}>
+            <Maximize2 size={14} /> Frame relationships
+          </button>
+        )
+      }
+    >
+      <dl className={styles.facts}>
+        <HeadquartersRow org={org} />
+        {funds.length > 0 && (
           <>
-            <section className={styles.section} aria-labelledby="pf-h">
-              <h3 id="pf-h">Documented portfolio</h3>
-              <p className={styles.metric}>
-                <span className="num">{portfolio.length}</span>
-                <span className={styles.metricNote}>companies with a verified investment</span>
-              </p>
-              <Exposure rows={exposure} />
-              <ul className={styles.compactList}>
-                {portfolio.slice(0, 30).map((p) => (
-                  <li key={p.id}>
-                    <button className={styles.linkBtn} onClick={() => onSelect(p.id)}>
-                      {p.name}
-                    </button>
-                    <span className={styles.muted}>{p.segment.value?.sectorLabel}</span>
-                  </li>
-                ))}
-              </ul>
-              {portfolio.length > 30 && (
-                <p className={styles.small}>
-                  And {portfolio.length - 30} more; use the list view to see all.
-                </p>
-              )}
-            </section>
-            <section className={styles.section} aria-labelledby="co-h">
-              <h3 id="co-h">Co-investors</h3>
-              {co.length === 0 ? (
-                <p className={styles.small}>No shared portfolio companies in the dataset.</p>
-              ) : (
-                <ul className={styles.compactList}>
-                  {co.map((c) => (
-                    <li key={c.id}>
-                      <button
-                        className={styles.linkBtn}
-                        aria-pressed={compare === c.id}
-                        onClick={() => setCompare(compare === c.id ? null : c.id)}
-                      >
-                        {ix.org.get(c.id)?.name}
-                      </button>
-                      <span className="num">{c.companyIds.length} shared</span>
-                    </li>
-                  ))}
-                </ul>
-              )}
-              {compareWith && (
-                <div className={styles.overlap}>
-                  <p className={styles.small}>Shared with {ix.org.get(compareWith.id)?.name}:</p>
-                  <ul className={styles.compactList}>
-                    {compareWith.companyIds.map((id) => (
-                      <li key={id}>
-                        <button className={styles.linkBtn} onClick={() => onSelect(id)}>
-                          {ix.org.get(id)?.name}
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-            </section>
+            <dt>Funds</dt>
+            <dd>
+              {funds.map((f) => f.name).join("; ")}{" "}
+              <EvidenceChips assertionIds={funds.flatMap((f) => f.managedByAssertionIds ?? [])} />
+            </dd>
           </>
         )}
-
-        {lens !== "capital" && (
-          <section className={styles.section} aria-labelledby="ag-h">
-            <h3 id="ag-h">Documented relationships</h3>
-            <dl className={styles.facts}>
-              <dt>Procurement contracts</dt>
-              <dd data-derived="agreements listed on the relationship panel; select a relationship line">
-                <span className="num">{contracts.length}</span>
-                {contracts.length > 0 && (
-                  <span className={styles.metricNote}>
-                    {" "}
-                    {formatAmount(sumCad(contracts), "CAD")} current disclosed value
-                  </span>
-                )}
-              </dd>
-              <dt>Grants and contributions</dt>
-              <dd data-derived="agreements listed on the relationship panel; select a relationship line">
-                <span className="num">{grants.length}</span>
-                {grants.length > 0 && (
-                  <span className={styles.metricNote}>
-                    {" "}
-                    {formatAmount(sumCad(grants), "CAD")} awarded
-                  </span>
-                )}
-              </dd>
-              {otherTransfers.length > 0 && (
-                <>
-                  <dt>Other transfer payments</dt>
-                  <dd data-derived="agreements listed in the dossiers of the recipients">
-                    <span className="num">{otherTransfers.length}</span>
-                    <span className={styles.metricNote}> not drawn as relationship lines</span>
-                  </dd>
-                </>
-              )}
-            </dl>
-            <p className={styles.small}>
-              Grants are funding, not purchases; recipients are not customers.
-            </p>
-            <Exposure rows={exposure} />
-          </section>
-        )}
-      </div>
-      <footer className={styles.cardFoot}>
-        <button className={styles.secondary} onClick={onFrame}>
-          <Maximize2 size={14} /> Frame relationships
-        </button>
-      </footer>
-    </div>
+      </dl>
+      {lens === "capital" ? (
+        <Portfolio id={org.id} compared={compared} onCompare={setCompared} />
+      ) : (
+        <Agreements id={org.id} />
+      )}
+    </Panel>
   );
 }
 
-function Exposure({ rows }: { rows: { label: string; n: number; share: number }[] }) {
+const byName = (ix: SnapshotIndex, ids: Iterable<string>): OrgView[] =>
+  [...ids].flatMap((id) => ix.org.get(id) ?? []).sort((a, b) => compareNames(a.name, b.name));
+
+interface PortfolioProps {
+  id: string;
+  compared: string | null;
+  onCompare: (id: string | null) => void;
+}
+
+function Portfolio({ id, compared, onCompare }: PortfolioProps) {
+  const ix = useData();
+  const portfolio = useMemo(() => byName(ix, ix.portfolio.get(id) ?? []), [ix, id]);
+  const others = useMemo(() => coInvestors(ix, id).slice(0, 8), [ix, id]);
+  const shared = others.find((c) => c.id === compared);
+  return (
+    <>
+      <Section id="pf-h" title="Documented portfolio">
+        <p className={styles.metric}>
+          <span className="num">{portfolio.length}</span>
+          <span className="muted small">
+            {companyNoun(portfolio.length)} with a verified investment
+          </span>
+        </p>
+        <Exposure companyIds={portfolio.map((c) => c.id)} />
+        <Companies companies={portfolio} />
+      </Section>
+      <Section id="co-h" title="Co-investors">
+        {others.length === 0 ? (
+          <p className={styles.small}>No shared portfolio companies in the dataset.</p>
+        ) : (
+          <ul className={styles.compactList}>
+            {others.map((c) => (
+              <li key={c.id}>
+                <button
+                  className={styles.linkBtn}
+                  aria-pressed={compared === c.id}
+                  onClick={() => onCompare(compared === c.id ? null : c.id)}
+                >
+                  {ix.org.get(c.id)?.name}
+                </button>
+                <span className="num">{c.companyIds.length} shared</span>
+              </li>
+            ))}
+          </ul>
+        )}
+        {shared && (
+          <div className={styles.overlap}>
+            <p className={styles.small}>Shared with {ix.org.get(shared.id)?.name}:</p>
+            <ul className={styles.compactList}>
+              {shared.companyIds.map((companyId) => (
+                <li key={companyId}>
+                  <OrgLink id={companyId} />
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </Section>
+    </>
+  );
+}
+
+function Agreements({ id }: { id: string }) {
+  const ix = useData();
+  const agreements = ix.agreementsByOrg.get(id) ?? [];
+  const companyIds = new Set(agreements.flatMap((g) => g.attributions.map((a) => a.orgId)));
+  const companies = byName(ix, companyIds).filter((o) => o.scope === "universe");
+  return (
+    <Section id="ag-h" title="Documented relationships">
+      <dl className={styles.facts}>
+        <AgreementCounts
+          agreements={agreements.filter((g) => g.counterpartyId === id)}
+          moneyOf={(g) => g.currentValue}
+          derived="agreements listed on the relationship panel; select a relationship line"
+          transfersDerived="agreements listed in the dossiers of the recipients"
+          notes={{
+            procurement: (cad) => `${cad} current disclosed value`,
+            grant_contribution: (cad) => `${cad} awarded`,
+            other_transfer: () => "not drawn as relationship lines",
+          }}
+        />
+      </dl>
+      <p className={styles.small}>
+        Grants are funding, not purchases; recipients are not customers.
+      </p>
+      <Exposure companyIds={companyIds} />
+      {companies.length > 0 && (
+        <>
+          <h4 className={styles.subhead}>Companies</h4>
+          <Companies companies={companies} />
+        </>
+      )}
+    </Section>
+  );
+}
+
+const FIRST = 30;
+/** Companies as links to their cards; a long list opens in full on request. */
+function Companies({ companies }: { companies: OrgView[] }) {
+  const [all, setAll] = useState(false);
+  return (
+    <>
+      <ul className={styles.compactList}>
+        {companies.slice(0, all ? undefined : FIRST).map((c) => (
+          <li key={c.id}>
+            <OrgLink id={c.id} />
+            <span className="muted">{c.segment.value?.sectorLabel}</span>
+          </li>
+        ))}
+      </ul>
+      {!all && companies.length > FIRST && (
+        <button className={styles.linkBtn} onClick={() => setAll(true)}>
+          Show all {companies.length}
+        </button>
+      )}
+    </>
+  );
+}
+
+function Exposure({ companyIds }: { companyIds: Iterable<string> }) {
+  const rows = sectorExposure(useData(), companyIds);
   if (!rows.length) return null;
   return (
     <ul className={styles.exposure} aria-label="Sector exposure">

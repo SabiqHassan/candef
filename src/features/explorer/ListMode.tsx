@@ -1,25 +1,39 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { useData } from "../../app/DataContext";
-import { compareNames } from "../../domain";
+import { compareNames, type SnapshotIndex } from "../../domain";
 import { financingCitations } from "../../domain/claims";
-import { formatTotals } from "../../domain/format";
-import type { OrgView } from "../../domain/schema/snapshot";
+import { formatFinancingSummary, formatPartialDate } from "../../domain/format";
+import type { FieldState, OrgView } from "../../domain/schema/snapshot";
+import { listed, MARKET_LABEL, ofFamily } from "../../ui/facts";
 import { CitationChips, EvidenceChips } from "../../ui/provenance";
+import { useExplorerState } from "./explorerState";
+import { OrgLink } from "./Panel";
 import styles from "./explorer.module.css";
 
-type SortKey = "name" | "sector" | "province" | "stage" | "contracts";
 /**
  * Rows rendered at first and added per step. Rendering every company at once cost 2 s and 142,000
  * DOM nodes at 3,000 companies (bench/stress); the rest render as the reader scrolls or asks.
  */
-export const LIST_PAGE = 100;
-const SORT_LABEL: Record<SortKey, string> = {
-  name: "Company",
-  sector: "Sector",
-  province: "Province",
-  stage: "Latest round",
-  contracts: "Procurement contracts",
-};
+const LIST_PAGE = 100;
+
+const contractsOf = (c: OrgView, ix: SnapshotIndex) =>
+  ofFamily(ix.agreementsByOrg.get(c.id) ?? [], "procurement").length;
+
+/** The table's columns; those with a key to sort by have a button for a header. */
+const COLUMNS: {
+  id: string;
+  label: string;
+  numeric?: boolean;
+  sortKey?: (c: OrgView, ix: SnapshotIndex) => string | number;
+}[] = [
+  { id: "name", label: "Company", sortKey: (c) => c.name },
+  { id: "sector", label: "Sector", sortKey: (c) => c.segment.value?.sectorLabel ?? "" },
+  { id: "province", label: "Province", sortKey: (c) => c.hq.value?.province ?? "" },
+  { id: "status", label: "Status" },
+  { id: "stage", label: "Latest round", sortKey: (c) => c.financing?.latestStage ?? "" },
+  { id: "capital", label: "Disclosed capital", numeric: true },
+  { id: "contracts", label: "Procurement contracts", numeric: true, sortKey: contractsOf },
+];
 
 /**
  * Accessible table view of the filtered universe. Also the automatic fallback when 3D is
@@ -28,107 +42,67 @@ const SORT_LABEL: Record<SortKey, string> = {
 export function ListMode({
   companies,
   reason,
-  onSelect,
-  selected,
-  offsetLeft,
-  offsetRight,
-  onBackToGraph,
+  networkLabel,
+  left,
+  right,
 }: {
   companies: OrgView[];
   reason: string | null;
-  onSelect: (id: string) => void;
-  selected: string | null;
-  offsetLeft: number;
-  offsetRight: number;
-  onBackToGraph?: () => void;
+  /** The network view the visitor returns to ("2D" or "3D"). */
+  networkLabel: string;
+  left: number;
+  right: number;
 }) {
   const ix = useData();
-  const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 }>({ key: "name", dir: 1 });
+  const { state, update } = useExplorerState();
+  const selected = state.sel;
+  const [sort, setSort] = useState({ id: "name", dir: 1 });
   const rows = useMemo(() => {
+    const { sortKey } = COLUMNS.find((c) => c.id === sort.id)!;
     // Keys are computed once per sort, not inside every comparison.
-    const key = (c: OrgView): string | number => {
-      switch (sort.key) {
-        case "sector":
-          return c.segment.value?.sectorLabel ?? "";
-        case "province":
-          return c.hq.value?.province ?? "";
-        case "stage":
-          return c.financing?.latestStage ?? "";
-        case "contracts":
-          return (ix.agreementsByOrg.get(c.id) ?? []).filter((g) => g.family === "procurement")
-            .length;
-        default:
-          return c.name;
-      }
-    };
-    const keyed = companies.map((c) => ({ c, k: key(c) }));
-    keyed.sort(
-      (a, b) =>
-        (typeof a.k === "number" ? a.k - (b.k as number) : compareNames(String(a.k), String(b.k))) *
-        sort.dir,
-    );
-    return keyed.map((x) => x.c);
+    const keyed = companies.map((c) => ({ c, key: sortKey!(c, ix) }));
+    const compare = (a: string | number, b: string | number) =>
+      typeof a === "number" ? a - Number(b) : compareNames(a, String(b));
+    return keyed.sort((a, b) => compare(a.key, b.key) * sort.dir).map(({ c }) => c);
   }, [companies, sort, ix]);
 
-  // Progressive rendering: a fresh result or a new order starts from the first page again.
-  // The limit belongs to one row set; a new set (filter or sort) derives the first page again.
+  // Progressive rendering. The limit belongs to one row set, so a fresh result or a new order
+  // starts from the first page again.
   const [paging, setPaging] = useState({ rows, limit: LIST_PAGE });
   const limit = paging.rows === rows ? paging.limit : LIST_PAGE;
-  const setLimit = (next: number) => setPaging({ rows, limit: next });
   // A selected company (for example from a shared link) is always rendered.
-  const selectedIndex = selected ? rows.findIndex((c) => c.id === selected) : -1;
+  const selectedIndex = rows.findIndex((c) => c.id === selected);
   const shown = Math.min(rows.length, Math.max(limit, selectedIndex + 1));
   const scroller = useRef<HTMLDivElement>(null);
   const sentinel = useRef<HTMLDivElement>(null);
   // A new row set starts at the top; otherwise the old scroll offset would sit at the end of the
   // shorter first page and immediately load the next one.
   useEffect(() => {
-    if (scroller.current) scroller.current.scrollTop = 0;
+    scroller.current!.scrollTop = 0;
   }, [rows]);
   useEffect(() => {
-    const target = sentinel.current;
-    if (!target || shown >= rows.length || typeof IntersectionObserver === "undefined") return;
+    if (shown >= rows.length) return;
     const observer = new IntersectionObserver(
       (entries) => {
-        if (entries.some((e) => e.isIntersecting))
-          setPaging({ rows, limit: Math.min(rows.length, shown + LIST_PAGE) });
+        if (entries.some((e) => e.isIntersecting)) setPaging({ rows, limit: shown + LIST_PAGE });
       },
       { root: scroller.current, rootMargin: "600px 0px" },
     );
-    observer.observe(target);
+    observer.observe(sentinel.current!);
     return () => observer.disconnect();
   }, [shown, rows]);
 
-  const header = (key: SortKey, label: string, numeric = false) => (
-    <th
-      scope="col"
-      className={numeric ? "num" : undefined}
-      aria-sort={sort.key === key ? (sort.dir === 1 ? "ascending" : "descending") : "none"}
-    >
-      <button
-        onClick={() => setSort((s) => ({ key, dir: s.key === key ? (s.dir === 1 ? -1 : 1) : 1 }))}
-      >
-        {label}
-      </button>
-    </th>
-  );
-
   return (
-    <div
-      ref={scroller}
-      className={styles.listMode}
-      style={{ left: offsetLeft + 16, right: offsetRight + 16 }}
-    >
-      {reason && (
+    <div ref={scroller} className={styles.listMode} style={{ left: left + 16, right: right + 16 }}>
+      {reason ? (
         <p className={styles.fallback} role="status">
           {reason} Showing the list view instead; every company, card and dossier remains available.
         </p>
-      )}
-      {onBackToGraph && !reason && (
+      ) : (
         <p className={styles.small}>
-          {companies.length} companies.{" "}
-          <button className={styles.linkBtn} onClick={onBackToGraph}>
-            Return to the 3D network
+          {companies.length} {companies.length === 1 ? "company" : "companies"}.{" "}
+          <button className={styles.linkBtn} onClick={() => update({ view: "graph" })}>
+            Return to the {networkLabel} network
           </button>
         </p>
       )}
@@ -136,20 +110,17 @@ export function ListMode({
       <div className={styles.mobileSort}>
         <label>
           Sort by
-          <select
-            value={sort.key}
-            onChange={(e) => setSort((s) => ({ ...s, key: e.target.value as SortKey }))}
-          >
-            {(Object.keys(SORT_LABEL) as SortKey[]).map((k) => (
-              <option key={k} value={k}>
-                {SORT_LABEL[k]}
+          <select value={sort.id} onChange={(e) => setSort({ ...sort, id: e.target.value })}>
+            {COLUMNS.filter((c) => c.sortKey).map(({ id, label }) => (
+              <option key={id} value={id}>
+                {label}
               </option>
             ))}
           </select>
         </label>
         <button
           aria-label={sort.dir === 1 ? "Ascending order" : "Descending order"}
-          onClick={() => setSort((s) => ({ ...s, dir: s.dir === 1 ? -1 : 1 }))}
+          onClick={() => setSort({ ...sort, dir: -sort.dir })}
         >
           {sort.dir === 1 ? "↑" : "↓"}
         </button>
@@ -158,20 +129,31 @@ export function ListMode({
         <caption className="visually-hidden">Companies matching the current filters</caption>
         <thead>
           <tr>
-            {header("name", "Company")}
-            {header("sector", "Sector")}
-            {header("province", "Province")}
-            <th scope="col">Status</th>
-            {header("stage", "Latest round")}
-            <th scope="col" className="num">
-              Disclosed capital
-            </th>
-            {header("contracts", "Procurement contracts", true)}
+            {COLUMNS.map(({ id, label, numeric, sortKey }) => {
+              const sorted = sort.id === id;
+              const order = sort.dir === 1 ? "ascending" : "descending";
+              return (
+                <th
+                  key={id}
+                  scope="col"
+                  className={numeric ? "num" : undefined}
+                  aria-sort={sortKey && (sorted ? order : "none")}
+                >
+                  {sortKey ? (
+                    <button onClick={() => setSort({ id, dir: sorted ? -sort.dir : 1 })}>
+                      {label}
+                    </button>
+                  ) : (
+                    label
+                  )}
+                </th>
+              );
+            })}
           </tr>
         </thead>
         <tbody>
           {rows.slice(0, shown).map((c) => (
-            <ListRow key={c.id} c={c} selected={selected === c.id} onSelect={onSelect} />
+            <ListRow key={c.id} c={c} selected={selected === c.id} />
           ))}
         </tbody>
       </table>
@@ -182,7 +164,7 @@ export function ListMode({
           {shown < rows.length && (
             <button
               className={styles.linkBtn}
-              onClick={() => setLimit(Math.min(rows.length, shown + LIST_PAGE))}
+              onClick={() => setPaging({ rows, limit: shown + LIST_PAGE })}
             >
               Show {Math.min(LIST_PAGE, rows.length - shown)} more
             </button>
@@ -193,84 +175,79 @@ export function ListMode({
   );
 }
 
+const State = ({ state, children }: { state: FieldState; children: string }) => (
+  <span data-state={state}>{children}</span>
+);
+
 /** One company row. Memoised so a selection re-renders two rows, not the whole list. */
-const ListRow = memo(function ListRow({
-  c,
-  selected,
-  onSelect,
-}: {
-  c: OrgView;
-  selected: boolean;
-  onSelect: (id: string) => void;
-}) {
+const ListRow = memo(function ListRow({ c, selected }: { c: OrgView; selected: boolean }) {
   const ix = useData();
-  const fin = financingCitations(ix, c);
-  const agreements = ix.agreementsByOrg.get(c.id) ?? [];
+  const citations = financingCitations(ix, c);
+  const { financing, segment, hq, research } = c;
+  const researched = research.financing?.state !== "not_researched";
+  const known = researched && financing?.roundsKnown ? financing : null;
+  const capital = known && formatFinancingSummary(known);
+  let noRound = <State state="not_found">None found</State>;
+  // Rounds that are reported but not verified are neither "none found" nor a verified round.
+  if (ix.roundsByCompany.get(c.id)?.length)
+    noRound = <State state="unconfirmed">Reported, not yet verified</State>;
+  if (!researched) noRound = <State state="not_researched">Not yet researched</State>;
   return (
     <tr aria-selected={selected}>
       <th scope="row">
-        <button className={styles.linkBtn} onClick={() => onSelect(c.id)}>
-          {c.name}
-        </button>
+        <OrgLink id={c.id} />
       </th>
       <td data-label="Sector">
-        {c.segment.value?.sectorLabel ?? <span data-state={c.segment.state}>Unclassified</span>}{" "}
+        {segment.value?.sectorLabel ?? <State state={segment.state}>Unclassified</State>}{" "}
         <EvidenceChips
-          assertionIds={c.segment.assertionIds}
-          basis={c.segment.epistemic === "analyst_interpretation" ? "interpretation" : "sourced"}
+          assertionIds={segment.assertionIds}
+          basis={segment.epistemic === "analyst_interpretation" ? "interpretation" : "sourced"}
         />
       </td>
       <td data-label="Province">
-        {c.hq.value?.province ?? <span data-state={c.hq.state}>Not stated</span>}{" "}
-        <EvidenceChips assertionIds={c.hq.assertionIds} />
+        {hq.value?.province ?? <State state={hq.state}>Not stated</State>}{" "}
+        <EvidenceChips assertionIds={hq.assertionIds} />
       </td>
       <td
         data-label="Status"
         data-derived="listing and ownership facts cited on the card and dossier"
       >
-        {[
-          c.marketStatus === "public"
-            ? "Public"
-            : c.marketStatus === "private"
-              ? "Private"
-              : "Listing status unknown",
-          c.ownership.status === "subsidiary" ? "Subsidiary" : null,
-          c.operating === "acquired" ? "Acquired" : null,
-        ]
-          .filter(Boolean)
-          .join(", ")}{" "}
+        {listed(
+          MARKET_LABEL[c.marketStatus],
+          c.ownership.status === "subsidiary" && "Subsidiary",
+          c.operating === "acquired" && "Acquired",
+        )}{" "}
         <EvidenceChips assertionIds={[...c.listing.assertionIds, ...c.ownership.assertionIds]} />
       </td>
       <td data-label="Latest round">
-        {c.financing?.latestStage ??
-          (c.research.financing?.state === "not_researched" ? (
-            <span data-state="not_researched">Not yet researched</span>
-          ) : (
-            <span data-state="not_found">None found</span>
-          ))}{" "}
-        <CitationChips citations={fin.latest} />
+        {financing?.latestStage ??
+          (known
+            ? `Stage not stated${known.latestRoundDate ? `, ${formatPartialDate(known.latestRoundDate)}` : ""}`
+            : noRound)}{" "}
+        <CitationChips citations={citations.latest} />
       </td>
       <td className="num" data-label="Disclosed capital">
-        {c.research.financing?.state === "not_researched" ? (
-          <span data-state="not_researched">Not yet researched</span>
-        ) : !c.financing?.roundsKnown ? (
-          <span data-state="not_found">None found</span>
-        ) : c.financing.totals.length ? (
-          formatTotals(c.financing.totals)
+        {capital ? (
+          <span data-state={NO_AMOUNT[capital.headline]} title={capital.note}>
+            {capital.headline}
+          </span>
         ) : (
-          <span data-state="undisclosed">Undisclosed</span>
+          noRound
         )}{" "}
-        <CitationChips citations={fin.total} basis="derived" />
+        <CitationChips citations={citations.total} basis="derived" />
       </td>
       <td
         className="num"
         data-label="Procurement contracts"
         data-derived="procurement contracts listed in the dossier"
       >
-        {c.research.agreements?.state === "not_researched" && !agreements.length
+        {research.agreements?.state === "not_researched" && !ix.agreementsByOrg.has(c.id)
           ? "Not yet researched"
-          : agreements.filter((g) => g.family === "procurement").length}
+          : contractsOf(c, ix)}
       </td>
     </tr>
   );
 });
+
+/** Headlines that are words, not figures. */
+const NO_AMOUNT: Record<string, string> = { Undisclosed: "undisclosed", "No total": "no_total" };

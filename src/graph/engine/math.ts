@@ -42,36 +42,25 @@ export function edgeCandidates(
     ),
   ];
 }
-export type ClipPoint = [number, number, number, number];
+type ClipPoint = [number, number, number, number];
 /** Homogeneous clipping against all six view-frustum planes, before dividing by w. */
 export function clipSegment(a: ClipPoint, b: ClipPoint): [ClipPoint, ClipPoint] | null {
   let lo = 0,
     hi = 1;
-  for (const [axis, sign] of [
-    [0, 1],
-    [0, -1],
-    [1, 1],
-    [1, -1],
-    [2, 1],
-    [2, -1],
-  ] as const) {
-    const da = a[3] + sign * a[axis],
-      db = b[3] + sign * b[axis];
-    if (da < 0 && db < 0) return null;
-    if (da < 0) lo = Math.max(lo, da / (da - db));
-    if (db < 0) hi = Math.min(hi, da / (da - db));
-  }
+  for (const axis of [0, 1, 2] as const)
+    for (const sign of [1, -1]) {
+      const da = a[3] + sign * a[axis],
+        db = b[3] + sign * b[axis];
+      if (da < 0 && db < 0) return null;
+      if (da < 0) lo = Math.max(lo, da / (da - db));
+      if (db < 0) hi = Math.min(hi, da / (da - db));
+    }
   if (lo > hi) return null;
-  const at = (t: number): ClipPoint => [
-    a[0] + t * (b[0] - a[0]),
-    a[1] + t * (b[1] - a[1]),
-    a[2] + t * (b[2] - a[2]),
-    a[3] + t * (b[3] - a[3]),
-  ];
+  const at = (t: number) => a.map((v, k) => v + t * (b[k]! - v)) as ClipPoint;
   return [at(lo), at(hi)];
 }
 
-export interface ScreenPoint {
+interface ScreenPoint {
   index: number;
   /** CSS pixels from the top-left of the host. */
   x: number;
@@ -90,17 +79,9 @@ export function nearestScreenPoint(
   points: Iterable<ScreenPoint>,
   radius: number,
 ): number | null {
-  let best: { index: number; distance: number; z: number } | null = null;
-  for (const p of points) {
-    if (p.z < -1 || p.z > 1) continue;
-    const distance = Math.hypot(p.x - x, p.y - y);
-    if (distance > radius) continue;
-    if (
-      !best ||
-      distance < best.distance ||
-      (distance === best.distance && (p.z < best.z || (p.z === best.z && p.index < best.index)))
-    )
-      best = { index: p.index, distance, z: p.z };
-  }
-  return best ? best.index : null;
+  const near = [...points]
+    .map((p) => ({ ...p, distance: Math.hypot(p.x - x, p.y - y) }))
+    .filter((p) => Math.abs(p.z) <= 1 && p.distance <= radius)
+    .sort((a, b) => a.distance - b.distance || a.z - b.z || a.index - b.index);
+  return near[0]?.index ?? null;
 }

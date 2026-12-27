@@ -8,27 +8,19 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { Snapshot, SnapshotManifest } from "../src/domain/schema/snapshot";
-import { writeFileAtomic } from "./atomic";
+import { arg } from "./arg";
+import { pointManifestAt, readManifest } from "./publish";
 
 export function rollback(outDir: string): SnapshotManifest {
-  const manifestPath = join(outDir, "manifest.json");
-  if (!existsSync(manifestPath)) throw new Error(`no manifest in ${outDir}`);
-  const m = JSON.parse(readFileSync(manifestPath, "utf8")) as SnapshotManifest;
+  const m = readManifest(outDir);
+  if (!m) throw new Error(`no manifest in ${outDir}`);
   const [target, ...rest] = m.previous;
   if (!target) throw new Error("no previous snapshot to roll back to");
   const file = join(outDir, target);
   if (!existsSync(file))
     throw new Error(`previous snapshot ${target} is missing; not rolling back`);
-  const snap = JSON.parse(readFileSync(file, "utf8")) as Pick<Snapshot, "meta">;
-  const next: SnapshotManifest = {
-    current: target,
-    schemaVersion: snap.meta.schemaVersion,
-    isDemo: snap.meta.isDemo,
-    builtAt: snap.meta.builtAt,
-    previous: [m.current, ...rest].slice(0, 3),
-  };
-  writeFileAtomic(manifestPath, JSON.stringify(next, null, 2));
-  return next;
+  const { meta } = JSON.parse(readFileSync(file, "utf8")) as Snapshot;
+  return pointManifestAt(outDir, target, meta, [m.current, ...rest]);
 }
 
 if (process.argv[1]?.endsWith("rollback.ts")) {
@@ -37,8 +29,10 @@ if (process.argv[1]?.endsWith("rollback.ts")) {
     console.error("usage: npm run data:rollback -- <demo|research> [--dir <dir>]");
     process.exit(1);
   }
-  const i = process.argv.indexOf("--dir");
-  const dir = resolve(i > 0 ? process.argv[i + 1]! : join("public", "data", dataset));
+  // `--dir` without a value must fail, not roll back the default folder.
+  const dir = resolve(
+    process.argv.includes("--dir") ? arg("--dir")! : join("public", "data", dataset),
+  );
   try {
     const m = rollback(dir);
     console.log(

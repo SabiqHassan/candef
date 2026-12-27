@@ -8,19 +8,20 @@
  *
  * Guarantees:
  *   - the review hash is computed by the same function the compiler uses (`reviewHashFor`);
- *   - a round is approved together with its disclosures and participations;
+ *   - a round is decided together with its disclosures and participations;
  *   - records that would fail their evidence rule are refused (approving them publishes nothing);
  *   - after writing, the corpus is re-loaded and every new review must validate, or all edited
  *     files are restored and the call fails.
  */
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { isMap, parseDocument, type Document } from "yaml";
-import type { Corpus, Provenance, ReviewBasis } from "../../src/domain/schema/corpus";
+import { type Document, isMap, parseDocument, type YAMLMap } from "yaml";
+import type { Assertion, Corpus, ReviewBasis } from "../../src/domain/schema/corpus";
 import { FactIndex } from "../compile/facts";
-import { hasIntactReview, hasValidReview, reviewHashFor, type ReviewedKind } from "../compile/hash";
-import { AuthoringError } from "./authoring";
+import { hasIntactReview, reviewHashFor } from "../compile/hash";
+import { AuthoringError, loadValid } from "./authoring";
 import { loadResearchCorpus, type Origin } from "./load";
+import { approvalOrgs, ownerRecords, partsOf, proposedRecords } from "./records";
 
 /** Reviewer names that must never sign an approval. */
 export const NOT_A_REVIEWER = /^(demo-fixture|agent:|pipeline:)|claude|codex|gemini|gpt|bot\b/i;
@@ -34,197 +35,174 @@ export interface ReviewRequest {
   bases?: Record<string, ReviewBasis>;
 }
 
-interface Target {
-  kind: ReviewedKind;
-  record: Provenance & Record<string, unknown>;
-  origin: Origin;
-  /** Participations have no ID: located by their round and position. */
-  roundId?: string;
-  index?: number;
-}
-
-/**
- * Proposed records about one organization that could be approved as they stand: facts passing their
- * evidence rule, and rounds, agreements (as recipient or prime) and acquisitions that cite evidence.
- * Shared by the review report and `candef review --org`, so both always list the same IDs.
- */
-export function approvableIds(corpus: Corpus, orgId: string, today: string): string[] {
-  const facts = new FactIndex(corpus, today);
-  const sources = new Set(corpus.sources.map((s) => s.id));
-  const cited = (r: Provenance) =>
-    r.evidence.length > 0 && r.evidence.every((e) => sources.has(e.sourceId));
-  const proposed = (r: Provenance) => r.verification === "proposed";
-  return [
-    ...corpus.assertions
-      .filter((a) => a.subjectId === orgId && proposed(a) && facts.meetsEvidenceRule(a))
-      .map((a) => a.id),
-    ...corpus.rounds
-      .filter((r) => r.companyId === orgId && proposed(r) && cited(r))
-      .map((r) => r.id),
-    ...corpus.agreements
-      .filter(
-        (g) =>
-          proposed(g) &&
-          cited(g) &&
-          g.parties.some(
-            (p) => p.orgId === orgId && (p.role === "prime" || p.role === "recipient"),
-          ),
-      )
-      .map((g) => g.id),
-    ...corpus.acquisitions
-      .filter((q) => q.targetId === orgId && proposed(q) && cited(q))
-      .map((q) => q.id),
-  ];
-}
-
-export function reviewRecords(root: string, req: ReviewRequest): { reviewed: string[] } {
-  return writeReviews(root, req, "verified");
-}
-
 export interface RejectRequest extends ReviewRequest {
   /** The owner's reason per record ID (required, at most 500 characters). */
   reasons: Record<string, string>;
 }
 
 /**
+ * Proposed records that could be approved as they stand: facts passing their evidence rule, and
+ * rounds, agreements and acquisitions that cite evidence.
+ */
+export function approvableRecords(corpus: Corpus, today: string): { id: string; orgs: string[] }[] {
+  const facts = new FactIndex(corpus, today);
+  const sources = new Set(corpus.sources.map((s) => s.id));
+  return proposedRecords(corpus)
+    .filter(({ kind, record }) =>
+      kind === "assertion"
+        ? facts.meetsEvidenceRule(record)
+        : record.evidence.length > 0 && record.evidence.every((e) => sources.has(e.sourceId)),
+    )
+    .map((r) => ({ id: r.record.id, orgs: approvalOrgs(r) }));
+}
+
+/** One organization's approvable records: the same IDs in the report and in `candef review --org`. */
+export const approvableIds = (corpus: Corpus, orgId: string, today: string): string[] =>
+  approvableRecords(corpus, today)
+    .filter((r) => r.orgs.includes(orgId))
+    .map((r) => r.id);
+
+export function reviewRecords(root: string, req: ReviewRequest): { reviewed: string[] } {
+  const verdicts = req.ids.map((id) => ({
+    id,
+    outcome: "verified" as const,
+    basis: req.bases?.[id],
+  }));
+  return { reviewed: writeReviews(root, verdicts, req).verified };
+}
+
+/**
  * OWNER ONLY, like `reviewRecords`: marks records `rejected` with a hash-bound review carrying the
- * owner's reason. Rejected records are never published and stay in research/ as history. A round is
- * rejected together with its disclosures and participations.
+ * owner's reason. Rejected records are never published and stay in research/ as history.
  */
 export function rejectRecords(root: string, req: RejectRequest): { rejected: string[] } {
-  for (const id of req.ids) {
-    const reason = req.reasons[id]?.trim();
-    if (!reason) throw new AuthoringError(`rejecting ${id} needs a reason`);
-    if (reason.length > 500)
-      throw new AuthoringError(`the reason for ${id} is over 500 characters`);
-  }
-  return { rejected: writeReviews(root, req, "rejected").reviewed };
+  const verdicts = req.ids.map((id) => ({
+    id,
+    outcome: "rejected" as const,
+    reason: req.reasons[id],
+  }));
+  return { rejected: writeReviews(root, verdicts, req).rejected };
 }
 
-function checkReviewer(reviewer: string) {
+/**
+ * The first record of each ID. Edits land where the last one was authored, so the reload check in
+ * `writeReviews` refuses an ID that two records share.
+ */
+const partsById = (corpus: Corpus) =>
+  new Map(
+    ownerRecords(corpus)
+      .reverse()
+      .map((r) => [r.record.id, partsOf(r)]),
+  );
+
+export interface Verdict {
+  id: string;
+  outcome: "verified" | "rejected";
+  /** Why it is rejected (required, at most 500 characters). */
+  reason?: string;
+  /** How an approval was reached. */
+  basis?: ReviewBasis;
+}
+
+/** OWNER ONLY. Writes approvals and rejections together: either all of them are applied or none. */
+export function writeReviews(
+  root: string,
+  verdicts: Verdict[],
+  { reviewer, at }: { reviewer: string; at: string },
+): Record<Verdict["outcome"], string[]> {
   if (!reviewer.trim() || NOT_A_REVIEWER.test(reviewer))
     throw new AuthoringError(`"${reviewer}" cannot sign reviews; approvals are the owner's`);
-}
+  const { corpus, origins } = loadValid(root);
+  const facts = new FactIndex(corpus, at);
+  const parts = partsById(corpus);
 
-function writeReviews(
-  root: string,
-  req: ReviewRequest | RejectRequest,
-  outcome: "verified" | "rejected",
-): { reviewed: string[] } {
-  checkReviewer(req.reviewer);
-  const loaded = loadResearchCorpus(root);
-  if (!loaded.corpus)
-    throw new AuthoringError("research/ does not validate; run `candef validate`");
-  const corpus = loaded.corpus;
-  const facts = new FactIndex(corpus, req.at);
-  const reasons = "reasons" in req ? req.reasons : {};
-
-  const targets: (Target & { note?: string; basis?: ReviewBasis })[] = [];
-  for (const id of req.ids) {
-    const origin = loaded.origins.get(id);
-    const assertion = corpus.assertions.find((a) => a.id === id);
-    const round = corpus.rounds.find((r) => r.id === id);
-    const agreement = corpus.agreements.find((g) => g.id === id);
-    const acquisition = corpus.acquisitions.find((q) => q.id === id);
-    if (!origin || !(assertion || round || agreement || acquisition))
-      throw new AuthoringError(`unknown or unreviewable record ${id}`);
-    const note = outcome === "rejected" ? reasons[id]!.trim() : undefined;
-    const basis = outcome === "verified" ? req.bases?.[id] : undefined;
-    if (assertion) {
+  const targets = verdicts.flatMap(({ id, outcome, reason, basis }) => {
+    const origin = origins.get(id);
+    const covered = parts.get(id);
+    if (!origin || !covered) throw new AuthoringError(`unknown or unreviewable record ${id}`);
+    const note = reason?.trim();
+    if (outcome === "rejected") {
+      if (!note) throw new AuthoringError(`rejecting ${id} needs a reason`);
+      if (note.length > 500)
+        throw new AuthoringError(`the reason for ${id} is over 500 characters`);
+    } else {
       // Only approvals need the evidence rule; a claim can always be rejected.
-      if (outcome === "verified" && !facts.meetsEvidenceRule(assertion))
+      const { kind, record } = covered[0];
+      if (kind === "assertion" && !facts.meetsEvidenceRule(record as Assertion))
         throw new AuthoringError(
           `${id} fails its evidence rule (missing source, related-link only, anonymous source, or city-level HQ without first-party evidence); approving it would publish nothing`,
         );
-      targets.push({ kind: "assertion", record: assertion, origin, note, basis });
-    } else if (round) {
-      targets.push({ kind: "round", record: round, origin, note, basis });
-      round.disclosures.forEach((d, j) =>
-        targets.push({
-          kind: "disclosure",
-          record: d,
-          origin: { ...origin, path: [...origin.path, "disclosures", j] },
-          note,
-          basis,
-        }),
+      const bare = covered.find(
+        ({ record: r }) => r.evidence.length === 0 && r.epistemic === "sourced_fact",
       );
-      round.participations.forEach((p, j) =>
-        targets.push({
-          kind: "participation",
-          record: p,
-          origin: { ...origin, path: [...origin.path, "participations", j] },
-          roundId: round.id,
-          index: j,
-          note,
-          basis,
-        }),
-      );
-    } else if (agreement)
-      targets.push({ kind: "agreement", record: agreement, origin, note, basis });
-    else if (acquisition)
-      targets.push({ kind: "acquisition", record: acquisition, origin, note, basis });
-  }
-  if (outcome === "verified")
-    for (const t of targets)
-      if (t.record.evidence.length === 0 && t.record.epistemic === "sourced_fact")
-        throw new AuthoringError(`a ${t.kind} in ${t.origin.file} has no evidence`);
-
-  const docs = new Map<string, { original: string; doc: Document }>();
-  for (const t of targets) {
-    if (!docs.has(t.origin.file)) {
-      const original = readFileSync(join(root, t.origin.file), "utf8");
-      docs.set(t.origin.file, { original, doc: parseDocument(original) });
+      if (bare) throw new AuthoringError(`a ${bare.kind} in ${origin.file} has no evidence`);
     }
-    const { doc } = docs.get(t.origin.file)!;
-    const node = doc.getIn(t.origin.path, true);
-    if (!isMap(node))
-      throw new AuthoringError(`${t.origin.file}:${t.origin.path.join(".")} is not a mapping`);
-    const hash = reviewHashFor(t.kind, { ...t.record, verification: outcome });
+    return covered.map((part, index) => ({
+      ...part,
+      id,
+      index,
+      outcome,
+      review: { by: reviewer, at, hash: reviewHashFor(part.kind, part.record), note, basis },
+      origin: { file: origin.file, path: [...origin.path, ...part.path] },
+    }));
+  });
+
+  const restore = editRecords(root, targets, (node, doc, { outcome, review }) => {
     node.set("verification", outcome);
-    node.set(
-      "review",
-      doc.createNode({
-        by: req.reviewer,
-        at: req.at,
-        hash,
-        ...(t.note === undefined ? {} : { note: t.note }),
-        ...(t.basis ? { basis: t.basis } : {}),
-      }),
-    );
-  }
-  for (const [file, { doc }] of docs) writeFileSync(join(root, file), doc.toString());
+    node.set("review", doc.createNode(review));
+  });
 
   // Post-condition: the reloaded corpus must carry exactly the reviews just written.
   const after = loadResearchCorpus(root).corpus;
-  const reloaded = (t: Target): unknown => {
-    if (!after) return undefined;
-    if (t.kind === "participation")
-      return after.rounds.find((r) => r.id === t.roundId)?.participations[t.index!];
-    const id = (t.record as { id?: string }).id;
-    return [
-      ...after.assertions,
-      ...after.rounds,
-      ...after.rounds.flatMap((r) => r.disclosures),
-      ...after.agreements,
-      ...after.acquisitions,
-    ].find((r) => r.id === id);
-  };
-  const ok = targets.every((t) => {
-    const rec = reloaded(t) as (Provenance & Record<string, unknown>) | undefined;
-    if (!rec) return false;
-    return outcome === "verified"
-      ? hasValidReview(t.kind, rec)
-      : rec.verification === "rejected" && hasIntactReview(t.kind, rec);
+  const reloaded = after && partsById(after);
+  // Also by their own ID: two rounds can hold a disclosure with the same one.
+  const named = new Map([...(reloaded?.values() ?? [])].flat().map((p) => [p.record.id, p.record]));
+  const intact = targets.every(({ id, index, kind, outcome, record: { id: ownId } }) => {
+    const record = ownId ? named.get(ownId) : reloaded?.get(id)?.[index]?.record;
+    return record?.verification === outcome && hasIntactReview(kind, record);
   });
-  if (!ok) {
-    for (const [file, { original }] of docs) writeFileSync(join(root, file), original);
+  if (!intact) {
+    restore();
     throw new AuthoringError(
       "a written review did not validate after reload; all edits were reverted",
     );
   }
-  return {
-    reviewed: targets.map(
-      (t) => (t.record as { id?: string }).id ?? `${t.origin.file}:${t.origin.path.join(".")}`,
-    ),
+  const written = (outcome: Verdict["outcome"]) =>
+    targets
+      .filter((t) => t.outcome === outcome)
+      .map((t) => t.record.id ?? `${t.origin.file}:${t.origin.path.join(".")}`);
+  return { verified: written("verified"), rejected: written("rejected") };
+}
+
+/**
+ * Edits records where they were authored, keeping comments and layout. Nothing is written until every
+ * edit has been made; a failed write restores the files, as does the returned function.
+ */
+export function editRecords<T extends { origin: Origin }>(
+  root: string,
+  targets: T[],
+  edit: (node: YAMLMap, doc: Document, target: T) => void,
+): () => void {
+  const files = new Map<string, { original: string; doc: Document }>();
+  for (const target of targets) {
+    const { file, path } = target.origin;
+    if (!files.has(file)) {
+      const original = readFileSync(join(root, file), "utf8");
+      files.set(file, { original, doc: parseDocument(original) });
+    }
+    const { doc } = files.get(file)!;
+    const node = doc.getIn(path, true);
+    if (!isMap(node)) throw new AuthoringError(`${file}:${path.join(".")} is not a mapping`);
+    edit(node, doc, target);
+  }
+  const restore = () => {
+    for (const [file, { original }] of files) writeFileSync(join(root, file), original);
   };
+  try {
+    for (const [file, { doc }] of files) writeFileSync(join(root, file), doc.toString());
+  } catch (e) {
+    restore();
+    throw e;
+  }
+  return restore;
 }

@@ -94,6 +94,22 @@ describe("candef new / source add / ledger", () => {
       }),
     ).toThrow(/already/);
   });
+  it("a name that is a number still makes a file that loads", () => {
+    const r = root();
+    newOrg(r, { kind: "company", name: "2024", by: "t" });
+    expect(loadResearchCorpus(r).corpus?.organizations[0]).toMatchObject({ slug: "2024" });
+  });
+  it("refuses a date that does not exist", () => {
+    const r = root();
+    newOrg(r, { kind: "company", name: "Fictional Beta", by: "t" });
+    for (const at of ["2026-13", "2026-00", "2026-12-32", "2026-1"])
+      expect(() =>
+        appendLedger(r, "fictional-beta", {
+          ...{ topic: "financing", outcome: "none_found", sourcesSearched: ["a"], by: "t" },
+          at,
+        }),
+      ).toThrow(/PartialDate must be/);
+  });
   it("appends ledger entries, keeps comments, and validates topic and outcome", () => {
     const r = root();
     newOrg(r, { kind: "company", name: "Fictional Beta", by: "t" });

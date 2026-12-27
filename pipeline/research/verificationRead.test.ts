@@ -6,8 +6,8 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { corpus, fact, ORG, source } from "./tiers/fixture.test-helpers";
-import { coveredByReads, loadReads, verificationRead } from "./verificationRead";
+import { corpus, fact, ORG, source } from "./check/fixture.test-helpers";
+import { loadReads, readsHolding, verificationRead } from "./verificationRead";
 import { reviewUnits } from "./decisions";
 
 const dirs: string[] = [];
@@ -81,11 +81,9 @@ describe("verification read", () => {
     });
     const reads = loadReads(cache);
     const hash = reviewUnits(c, "2026-10-20").find((u) => u.id === "asr_year")!.hash;
-    expect(coveredByReads("asr_year", hash, [{ part: "value" }], new Set(), reads).missing).toEqual(
-      [],
-    );
-    expect(
-      coveredByReads("asr_year", "0".repeat(64), [{ part: "value" }], new Set(), reads).missing,
-    ).toEqual(["value"]);
+    const held = (current: string) =>
+      readsHolding({ id: "asr_year", hash: current }, [{ part: "value" }], reads);
+    expect(held(hash)!.map((r) => r.sourceId)).toEqual(["src_nocopy"]);
+    expect(held("0".repeat(64))).toBeNull();
   });
 });

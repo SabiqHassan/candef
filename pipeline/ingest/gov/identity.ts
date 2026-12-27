@@ -1,19 +1,17 @@
+import { z } from "zod";
+import { append } from "../../../src/domain/collections";
 import type { Agreement } from "../../../src/domain/schema/corpus";
-import { compare, digest, parseLocator } from "./locators";
+import { byId, compare, digest, parseLocator } from "./locators";
+import { unique } from "./util";
 
-export interface ReconciliationCase {
-  key: string;
-  ids: string[];
-  classification: "revised_total_candidate" | "separate_component_candidate" | "unknown";
-  reason: string;
-}
-export interface AgreementIdentity {
-  id: string;
-  legacyIds: string[];
-  rowIds: string[];
-  key: string;
-  reason: string;
-}
+export const AgreementIdentity = z.object({
+  id: z.string(),
+  legacyIds: z.array(z.string()),
+  rowIds: z.array(z.string()),
+  key: z.string(),
+  reason: z.string(),
+});
+export type AgreementIdentity = z.infer<typeof AgreementIdentity>;
 export function partyScope(a: Agreement): string {
   return JSON.stringify([
     a.family,
@@ -24,77 +22,65 @@ export function partyScope(a: Agreement): string {
   ]);
 }
 export function externalValues(a: Agreement, system: string): string[] {
-  return [
-    ...new Set(
-      a.externalIds.filter((x) => x.system === system && x.value.trim()).map((x) => x.value.trim()),
-    ),
-  ].sort(compare);
+  const values = a.externalIds.filter((x) => x.system === system).map((x) => x.value.trim());
+  return unique(values.filter(Boolean)).sort(compare);
 }
+export const numberSystem = (a: Agreement): string =>
+  a.family === "grant_contribution"
+    ? "tbs-grants:agreement_number"
+    : "tbs-contracts:procurement_id";
 /** Only IDs which identify an agreement within its party scope. Batches and solicitations excluded. */
 export function identityTokens(a: Agreement): string[] {
-  const systems =
-    a.family === "procurement"
-      ? ["tbs-contracts:procurement_id", "canadabuys:contractNumber"]
-      : ["tbs-grants:ref_number"];
-  const values = systems.flatMap((s) =>
-    externalValues(a, s).map((v) => `${partyScope(a)}:${s}:${v}`),
-  );
-  if (a.family === "grant_contribution")
-    for (const e of a.evidence) {
-      const ref = parseLocator(e.locator)?.get("ref_number");
-      if (ref) values.push(`${partyScope(a)}:tbs-grants:ref_number:${ref}`);
-    }
-  return [...new Set(values)].sort(compare);
+  const scope = partyScope(a);
+  const tokens = (system: string, values = externalValues(a, system)) =>
+    values.map((value) => `${scope}:${system}:${value}`);
+  const cited =
+    a.family === "grant_contribution"
+      ? a.evidence.map((e) => parseLocator(e.locator)?.get("ref_number") ?? "").filter(Boolean)
+      : [];
+  return unique([
+    ...(a.family === "procurement"
+      ? [...tokens("tbs-contracts:procurement_id"), ...tokens("canadabuys:contractNumber")]
+      : tokens("tbs-grants:ref_number")),
+    ...tokens("tbs-grants:ref_number", cited),
+  ]).sort(compare);
 }
-export function reconcileNumbers(agreements: Agreement[]): {
-  agreements: Agreement[];
-  cases: ReconciliationCase[];
-} {
+
+const caseReasons = {
+  revised_total_candidate:
+    "Same scoped number, program and start date; a revised total is plausible but not proven; do not sum",
+  separate_component_candidate:
+    "Same scoped number, differing programs; separate components or a renamed program remain possible; do not sum",
+  unknown:
+    "Shared scoped identifier without enough evidence to distinguish duplicate from separate agreement; do not sum",
+};
+function classify(group: Agreement[]): keyof typeof caseReasons {
+  if (group.some((a) => a.family !== "grant_contribution")) return "unknown";
+  const programs = group.map((a) => JSON.stringify(externalValues(a, "tbs-grants:program")));
+  if (new Set(programs).size > 1) return "separate_component_candidate";
+  const start = group[0]!.startOn;
+  return start !== null && group.every((a) => a.startOn === start)
+    ? "revised_total_candidate"
+    : "unknown";
+}
+export function reconcileNumbers(agreements: Agreement[]) {
   const groups = new Map<string, Agreement[]>();
   for (const a of agreements) {
-    const values =
-      a.family === "grant_contribution"
-        ? externalValues(a, "tbs-grants:agreement_number")
-        : [
-            ...externalValues(a, "tbs-contracts:procurement_id"),
-            ...externalValues(a, "canadabuys:contractNumber"),
-          ];
-    for (const value of values) {
-      const key = JSON.stringify([partyScope(a), value]);
-      groups.set(key, [...(groups.get(key) ?? []), a]);
-    }
+    const values = externalValues(a, numberSystem(a));
+    if (a.family !== "grant_contribution")
+      values.push(...externalValues(a, "canadabuys:contractNumber"));
+    for (const value of values) append(groups, JSON.stringify([partyScope(a), value]), a);
   }
-  const cases: ReconciliationCase[] = [],
-    held = new Set<string>();
-  for (const [key, entries] of groups) {
+  const cases = [...groups].flatMap(([key, entries]) => {
     const group = [...new Map(entries.map((a) => [a.id, a])).values()];
-    if (group.length < 2) continue;
-    const programs = new Set(
-      group.map((a) => JSON.stringify(externalValues(a, "tbs-grants:program"))),
-    );
-    const sameStart = group.every((a) => a.startOn !== null && a.startOn === group[0]!.startOn);
-    const classification = group.every((a) => a.family === "grant_contribution")
-      ? programs.size > 1
-        ? "separate_component_candidate"
-        : sameStart
-          ? "revised_total_candidate"
-          : "unknown"
-      : "unknown";
-    cases.push({
-      key: digest(key),
-      ids: group.map((a) => a.id).sort(compare),
-      classification,
-      reason:
-        classification === "revised_total_candidate"
-          ? "Same scoped number, program and start date; a revised total is plausible but not proven; do not sum"
-          : classification === "separate_component_candidate"
-            ? "Same scoped number, differing programs; separate components or a renamed program remain possible; do not sum"
-            : "Shared scoped identifier without enough evidence to distinguish duplicate from separate agreement; do not sum",
-    });
-    group.forEach((a) => held.add(a.id));
-  }
+    if (group.length < 2) return [];
+    const classification = classify(group);
+    const ids = group.map((a) => a.id).sort(compare);
+    return [{ key: digest(key), ids, classification, reason: caseReasons[classification] }];
+  });
+  const held = new Set(cases.flatMap((c) => c.ids));
   return {
-    agreements: agreements.filter((a) => !held.has(a.id)).sort((a, b) => compare(a.id, b.id)),
+    agreements: agreements.filter((a) => !held.has(a.id)).sort(byId),
     cases: cases.sort((a, b) => compare(a.key, b.key)),
   };
 }

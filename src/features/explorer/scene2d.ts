@@ -6,50 +6,30 @@
 import type { SnapshotIndex } from "../../domain";
 import type { LensScene } from "./sceneData";
 import {
+  computeLayout2D,
   layoutInputFromSnapshot,
   type Layout2D,
-  type LayoutInput,
   type LensId,
-  computeLayout2D,
 } from "../../graph/engine2d/layout2d";
 import type { MapContext } from "../../graph/engine2d/NetworkCanvas2D";
 
-export interface Prepared2D {
-  input: LayoutInput;
-  layout: Layout2D;
-}
-
-const cache = new WeakMap<SnapshotIndex, Prepared2D>();
+const cache = new WeakMap<SnapshotIndex, Layout2D>();
 
 /** The 2D layout for a snapshot, computed once per snapshot. */
-export function prepare2D(ix: SnapshotIndex): Prepared2D {
-  const hit = cache.get(ix);
-  if (hit) return hit;
-  const started = performance.now();
-  const input = layoutInputFromSnapshot(ix.snap);
-  const layout = computeLayout2D(input);
-  performance.measure?.("candef:layout2d", { start: started, end: performance.now() });
-  const prepared = { input, layout };
-  cache.set(ix, prepared);
-  return prepared;
+export function prepare2D(ix: SnapshotIndex): Layout2D {
+  const layout = cache.get(ix) ?? computeLayout2D(layoutInputFromSnapshot(ix.snap));
+  cache.set(ix, layout);
+  return layout;
 }
 
-/** Same scene, 2D positions. Reports ids the layout did not place (none expected). */
-export function sceneFor2D(scene: LensScene, prepared: Prepared2D): LensScene {
-  const { layout } = prepared;
-  const positions = new Float32Array(scene.data.nodes.count * 3);
-  const missing: string[] = [];
-  scene.ids.forEach((id, i) => {
-    const p = layout.positions.get(id) ?? layout.institutions[scene.lens].get(id);
-    if (!p) {
-      missing.push(id);
-      return;
-    }
-    positions[i * 3] = p[0];
-    positions[i * 3 + 1] = p[1];
-  });
-  if (missing.length && import.meta.env.DEV)
-    console.warn(`2D layout: ${missing.length} nodes without a position`, missing.slice(0, 5));
+/** Same scene, 2D positions (the layout places every id; tested on the stress data). */
+export function sceneFor2D(scene: LensScene, layout: Layout2D): LensScene {
+  const positions = Float32Array.from(
+    scene.ids.flatMap((id) => {
+      const [x, y] = layout.positions.get(id) ?? layout.institutions[scene.lens].get(id) ?? [0, 0];
+      return [x, y, 0];
+    }),
+  );
   return { ...scene, data: { ...scene.data, nodes: { ...scene.data.nodes, positions } } };
 }
 
@@ -59,20 +39,7 @@ const HUB_LABEL: Record<LensId, string> = {
   industry: "Across several sectors",
 };
 
-export function mapContext(prepared: Prepared2D, lens: LensId): MapContext {
-  const { layout, input } = prepared;
-  const subIndex = new Map(layout.subsectors.map((s, i) => [s.id, i]));
-  const membership = new Map<string, [number, number]>();
-  for (const c of input.companies) {
-    const s = layout.sectorOf.get(c.id);
-    if (s !== undefined) membership.set(c.id, [s, subIndex.get(c.subsectorId) ?? -1]);
-  }
+export function mapContext(layout: Layout2D, lens: LensId): MapContext {
   const hubUsed = [...layout.placement[lens].values()].includes("hub");
-  return {
-    sectors: layout.sectors,
-    subsectors: layout.subsectors,
-    membership,
-    hub: layout.hub,
-    hubLabel: hubUsed ? HUB_LABEL[lens] : null,
-  };
+  return { ...layout, hubLabel: hubUsed ? HUB_LABEL[lens] : null };
 }

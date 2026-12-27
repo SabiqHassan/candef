@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { NODE_COLORS } from "../graph/engine/buffers";
+import { buildBuffers, NODE_COLORS } from "../graph/engine/buffers";
 
 const css = readFileSync(new URL("./tokens.css", import.meta.url), "utf8");
 const token = (name: string) => {
@@ -60,12 +60,40 @@ describe("3D scene colours (WCAG 1.4.11 non-text contrast, 3:1)", () => {
     it(`--${edge} at the emphasised-line opacity (0.8, a selected company's lines)`, () => {
       expect(contrast(blend(token(edge), SCENE_BG, 0.8), SCENE_BG)).toBeGreaterThanOrEqual(3);
     });
-  it("documents that default overview lines are deliberately faint (opacity up to 0.28)", () => {
+  it("documents that overview lines are deliberately faint, the more so the more there are", () => {
     // Known, accepted trade-off (docs/DESIGN.md): at full-network zoom the lines stay faint so the
     // network does not turn into a hairball; selecting a company or investor raises them to 0.8,
     // and every relationship is also available as text in the list view and the relationship panel.
-    const faint = contrast(blend(token("edge-capital"), SCENE_BG, 0.28), SCENE_BG);
-    expect(faint).toBeLessThan(3);
-    expect(faint).toBeGreaterThan(1.5);
+    const measured = (lines: number, records: number) => {
+      const ends = new Uint32Array(lines);
+      const { edges } = buildBuffers(
+        {
+          nodes: {
+            count: 2,
+            ids: ["a", "b"],
+            labels: ["", ""],
+            kinds: new Uint8Array(2),
+            positions: new Float32Array(6),
+          },
+          edges: {
+            count: lines,
+            source: ends,
+            target: ends.map(() => 1),
+            kinds: new Uint8Array(lines),
+            styles: new Uint8Array(lines),
+            weight: new Uint16Array(lines).fill(records),
+          },
+        },
+        null,
+        null,
+        new Set(),
+      );
+      const opacity = edges[0]!.alpha[0]!;
+      return contrast(blend(token("edge-capital"), SCENE_BG, opacity), SCENE_BG);
+    };
+    expect(measured(46, 1)).toBeGreaterThan(1.8);
+    expect(measured(10, 40)).toBeLessThan(3);
+    expect(measured(1000, 1)).toBeLessThan(1.5);
+    expect(measured(1000, 1)).toBeLessThan(measured(120, 1));
   });
 });

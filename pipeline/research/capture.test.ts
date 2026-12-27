@@ -113,6 +113,16 @@ describe("candef capture (local test server)", () => {
     );
     t.cleanup();
   });
+  it.runIf(process.platform === "win32")(
+    "refuses research/ itself as the cache, however its letters are cased",
+    async () => {
+      const t = setup("/news/a", "allowed");
+      await expect(captureSource(t.root, t.id, { cacheDir: t.root.toUpperCase() })).rejects.toThrow(
+        /outside research/,
+      );
+      t.cleanup();
+    },
+  );
   it("stores the bytes outside research/, records hashes, and identifies CANDEF", async () => {
     const t = setup("/news/a", "allowed");
     const cap = await captureSource(t.root, t.id, { cacheDir: t.cache });
@@ -130,7 +140,7 @@ describe("candef capture (local test server)", () => {
 
   it("fingerprints a source whose terms do not allow a copy: hashes only, no bytes kept", async () => {
     const t = setup("/news/a", "unknown");
-    const fp = await fingerprintSource(t.root, t.id, {});
+    const fp = await fingerprintSource(t.root, t.id);
     expect(fp.id).toMatch(/^fp_/);
     expect(fp.textSha256).toBe(sha256Text("Fictional Alpha raised a seed round."));
     const src = loadResearchCorpus(t.root).corpus!.sources[0]!;
@@ -143,7 +153,7 @@ describe("candef capture (local test server)", () => {
   });
   it("fingerprinting still honours robots.txt", async () => {
     const t = setup("/blocked/page", "unknown");
-    await expect(fingerprintSource(t.root, t.id, {})).rejects.toThrow(/robots\.txt disallows/);
+    await expect(fingerprintSource(t.root, t.id)).rejects.toThrow(/robots\.txt disallows/);
     t.cleanup();
   });
 });

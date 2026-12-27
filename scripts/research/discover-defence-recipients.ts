@@ -14,163 +14,131 @@
  *   - National Defence contracts (owner_org dnd-mdn) with a vendor postal area.
  * Individuals (recipient_type P) and government bodies are skipped.
  */
-import {
-  createReadStream,
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
-import { join, resolve } from "node:path";
-import { readCsv } from "../../pipeline/ingest/gov/csv";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
+import { readColumns } from "../../pipeline/ingest/gov/csv";
+import { sourceColumns } from "../../pipeline/ingest/gov/tbs";
+import { datasetFlag, increment, runAsScript } from "../../pipeline/ingest/gov/util";
 
-const root = process.cwd();
-const cache = join(root, "research-cache", "gov-data");
-const at = process.argv.indexOf("--data");
-const newest = existsSync(cache)
-  ? readdirSync(cache)
-      .filter((n) => /^\d{4}-\d{2}-\d{2}$/.test(n) && statSync(join(cache, n)).isDirectory())
-      .sort()
-      .at(-1)
-  : undefined;
-const data = at > 0 ? resolve(process.argv[at + 1]!) : newest ? join(cache, newest) : null;
-if (!data || !existsSync(data)) {
-  console.error("Government dataset folder not found.");
-  process.exit(1);
-}
-
-interface Group {
-  names: Record<string, number>;
-  bn: string | null;
-  postal: Set<string>;
-  cities: Set<string>;
-  provinces: Set<string>;
-  defenceGrants: { ref: string; program: string; value: number; start: string; dept: string }[];
-  dndContracts: { ref: string; value: number; date: string; desc: string }[];
-}
-const groups = new Map<string, Group>();
-const norm = (s: string) =>
-  s
-    .toLowerCase()
-    .replace(/[^a-z0-9 ]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-const first = (s: string) => (s ?? "").split("|")[0]!.trim();
-function group(key: string, init: () => Group): Group {
-  let g = groups.get(key);
-  if (!g) groups.set(key, (g = init()));
-  return g;
-}
-const blank = (bn: string | null): Group => ({
-  names: {},
-  bn,
-  postal: new Set(),
-  cities: new Set(),
-  provinces: new Set(),
-  defenceGrants: [],
-  dndContracts: [],
+const newGroup = (businessNumber: string | null) => ({
+  businessNumber,
+  names: {} as Record<string, number>,
+  postal: new Set<string>(),
+  cities: new Set<string>(),
+  provinces: new Set<string>(),
+  defenceGrants: [] as { value: number; [detail: string]: unknown }[],
+  dndContracts: [] as { value: number; [detail: string]: unknown }[],
 });
-
-// Grants: defence programs.
-{
-  const stream = createReadStream(join(data, "grants.csv"));
-  const DEFENCE = /defence|defense|ideas|rdii|dnd/i;
-  for await (const r of readCsv(stream)) {
-    const program = r.prog_name_en ?? "";
-    if (!DEFENCE.test(program)) continue;
-    if ((r.recipient_type ?? "") === "P" || (r.recipient_type ?? "") === "G") continue;
-    const name = first(r.recipient_legal_name ?? "");
-    if (!name) continue;
-    const bn = (r.recipient_business_number ?? "").replace(/\D/g, "").slice(0, 9) || null;
-    const postal = first(r.recipient_postal_code ?? "")
-      .replace(/\s/g, "")
-      .slice(0, 3)
-      .toUpperCase();
-    const g = group(bn ? `bn:${bn}` : `n:${norm(name)}|${postal}`, () => blank(bn));
-    g.names[name] = (g.names[name] ?? 0) + 1;
-    if (postal) g.postal.add(postal);
-    const city = first(r.recipient_city ?? "");
-    if (city) g.cities.add(city);
-    const prov = first(r.recipient_province ?? "");
-    if (prov) g.provinces.add(prov);
-    g.defenceGrants.push({
-      ref: `${r.ref_number};amendment_number=${r.amendment_number}`,
-      program,
-      value: Number(r.agreement_value || 0),
-      start: r.agreement_start_date ?? "",
-      dept: r.owner_org ?? "",
-    });
-  }
-  stream.destroy();
+const groups = new Map<string, ReturnType<typeof newGroup>>();
+function groupFor(bn: string | null, name: string, postal: string) {
+  const key = bn ? `bn:${bn}` : `n:${norm(name)}|${postal}`;
+  const group = groups.get(key) ?? newGroup(bn);
+  groups.set(key, group);
+  increment(group.names, name);
+  if (postal) group.postal.add(postal);
+  return group;
 }
 
-// Contracts: National Defence vendors with a postal area.
-{
-  const stream = createReadStream(join(data, "contracts.csv"));
-  for await (const r of readCsv(stream)) {
-    if ((r.owner_org ?? "") !== "dnd-mdn") continue;
-    const name = (r.vendor_name ?? "").trim();
-    const postal = (r.vendor_postal_code ?? "").replace(/\s/g, "").slice(0, 3).toUpperCase();
-    if (!name || !/^[A-Z]\d[A-Z]$/.test(postal)) continue;
-    const g = group(`n:${norm(name)}|${postal}`, () => blank(null));
-    g.names[name] = (g.names[name] ?? 0) + 1;
-    g.postal.add(postal);
-    g.dndContracts.push({
-      ref: r.reference_number ?? "",
-      value: Number(r.contract_value || 0),
-      date: r.contract_date ?? "",
-      desc: (r.description_en ?? "").trim().slice(0, 60),
-    });
-  }
-  stream.destroy();
-}
-
-// Companies already in research/ (by BN and by normalised name), so they are not proposed twice.
-const known = { bn: new Set<string>(), names: new Set<string>() };
-for (const f of readdirSync(join(root, "research", "orgs"))) {
-  const text = readFileSync(join(root, "research", "orgs", f), "utf8");
-  for (const m of text.matchAll(/value:\s*\{\s*system:\s*cra-bn,\s*value:\s*"?(\d{9})/g))
-    known.bn.add(m[1]!);
-  for (const m of text.matchAll(/^\s+name:\s*"?([^"\n]+)"?/gm)) known.names.add(norm(m[1]!));
-  for (const m of text.matchAll(/predicate: legal_name\s*\n\s+value:\s*"?([^"\n]+)"?/g))
-    known.names.add(norm(m[1]!));
-}
-const stripSuffix = (s: string) =>
-  norm(s)
-    .replace(/\b(inc|ltd|limited|corp|corporation|incorporated|ltee)\b/g, "")
-    .replace(/\s+/g, " ")
+/** Part of the stored group keys, so accents stay word breaks here. */
+const norm = (text: string) =>
+  text
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
     .trim();
-const knownStripped = new Set([...known.names].map(stripSuffix));
+const withoutLegalForm = (name: string) =>
+  norm(norm(name).replace(/\b(inc|ltd|limited|corp|corporation|incorporated|ltee)\b/g, ""));
+/** Bilingual cells read "English|French". */
+const english = (cell: string) => cell.split("|")[0]!.trim();
+const postalArea = (code: string) => code.replace(/\s/g, "").slice(0, 3).toUpperCase();
 
-const out = [...groups.entries()]
-  .map(([key, g]) => {
-    const name = Object.entries(g.names).sort((a, b) => b[1] - a[1])[0]![0];
-    const isKnown = (g.bn && known.bn.has(g.bn)) || knownStripped.has(stripSuffix(name));
+/** Contributions from defence programs. */
+function addGrant(cell: (column: string) => string): void {
+  const program = cell("prog_name_en");
+  const name = english(cell("recipient_legal_name"));
+  if (!/defence|defense|ideas|rdii|dnd/i.test(program)) return;
+  if (["P", "G"].includes(cell("recipient_type")) || !name) return;
+  const bn = cell("recipient_business_number").replace(/\D/g, "").slice(0, 9) || null;
+  const group = groupFor(bn, name, postalArea(english(cell("recipient_postal_code"))));
+  const city = english(cell("recipient_city"));
+  if (city) group.cities.add(city);
+  const province = english(cell("recipient_province"));
+  if (province) group.provinces.add(province);
+  group.defenceGrants.push({
+    ref: `${cell("ref_number")};amendment_number=${cell("amendment_number")}`,
+    program,
+    value: Number(cell("agreement_value")),
+    start: cell("agreement_start_date"),
+    dept: cell("owner_org"),
+  });
+}
+/** National Defence vendors with a postal area. */
+function addContract(cell: (column: string) => string): void {
+  const name = cell("vendor_name").trim();
+  const postal = postalArea(cell("vendor_postal_code"));
+  if (cell("owner_org") !== "dnd-mdn" || !name || !/^[A-Z]\d[A-Z]$/.test(postal)) return;
+  groupFor(null, name, postal).dndContracts.push({
+    ref: cell("reference_number"),
+    value: Number(cell("contract_value")),
+    date: cell("contract_date"),
+    desc: cell("description_en").trim().slice(0, 60),
+  });
+}
+
+/** Companies already in research/ (by BN and by normalised name), so they are not proposed twice. */
+function knownCompanies() {
+  const directory = resolve("research", "orgs");
+  const text = readdirSync(directory)
+    .map((file) => readFileSync(join(directory, file), "utf8"))
+    .join("\n");
+  const all = (pattern: RegExp) => [...text.matchAll(pattern)].map((match) => match[1]!);
+  return {
+    numbers: new Set(all(/value:\s*\{\s*system:\s*cra-bn,\s*value:\s*"?(\d{9})/g)),
+    names: new Set(
+      [
+        ...all(/^\s+name:\s*"?([^"\n]+)"?/gm),
+        ...all(/predicate: legal_name\s*\n\s+value:\s*"?([^"\n]+)"?/g),
+      ].map(withoutLegalForm),
+    ),
+  };
+}
+
+runAsScript(import.meta.url, async (args) => {
+  const data = datasetFlag(args);
+  const read = async (file: string, columns: readonly string[], add: typeof addGrant) => {
+    for await (const row of readColumns(join(data, file), columns))
+      add((column) => row[column] ?? "");
+  };
+  const grantColumns = [...sourceColumns.grants, "recipient_city", "recipient_province"];
+  await read("grants.csv", grantColumns, addGrant);
+  await read("contracts.csv", sourceColumns.contracts, addContract);
+  const known = knownCompanies();
+  const total = (entries: { value: number }[]) =>
+    Math.round(entries.reduce((sum, entry) => sum + entry.value, 0));
+  const found = [...groups].map(([key, group]) => {
+    const name = Object.entries(group.names).sort(([, a], [, b]) => b - a)[0]![0];
     return {
       key,
       name,
-      businessNumber: g.bn,
-      postalAreas: [...g.postal],
-      cities: [...g.cities].slice(0, 3),
-      provinces: [...g.provinces],
-      alreadyInResearch: !!isKnown,
-      defenceGrantCount: g.defenceGrants.length,
-      defenceGrantTotal: Math.round(g.defenceGrants.reduce((s, x) => s + x.value, 0)),
-      dndContractCount: g.dndContracts.length,
-      dndContractTotal: Math.round(g.dndContracts.reduce((s, x) => s + x.value, 0)),
-      defenceGrants: g.defenceGrants.slice(0, 6),
-      dndContracts: g.dndContracts.slice(0, 6),
+      businessNumber: group.businessNumber,
+      postalAreas: [...group.postal],
+      cities: [...group.cities].slice(0, 3),
+      provinces: [...group.provinces],
+      alreadyInResearch:
+        known.numbers.has(group.businessNumber ?? "") || known.names.has(withoutLegalForm(name)),
+      defenceGrantCount: group.defenceGrants.length,
+      defenceGrantTotal: total(group.defenceGrants),
+      dndContractCount: group.dndContracts.length,
+      dndContractTotal: total(group.dndContracts),
+      defenceGrants: group.defenceGrants.slice(0, 6),
+      dndContracts: group.dndContracts.slice(0, 6),
     };
-  })
-  .filter((x) => x.defenceGrantCount + x.dndContractCount > 0);
-
-const dir = join(root, "research-cache", "discovery");
-mkdirSync(dir, { recursive: true });
-const file = join(dir, `defence-recipients-${data.split(/[\\/]/).at(-1)}.json`);
-writeFileSync(file, JSON.stringify(out));
-const fresh = out.filter((x) => !x.alreadyInResearch);
-console.log(
-  `${out.length} organizations with defence-program grants or National Defence contracts; ${fresh.length} not yet in research/ → ${file}`,
-);
+  });
+  const directory = resolve("research-cache", "discovery");
+  mkdirSync(directory, { recursive: true });
+  const file = join(directory, `defence-recipients-${basename(data)}.json`);
+  writeFileSync(file, JSON.stringify(found));
+  const fresh = found.filter((company) => !company.alreadyInResearch);
+  console.log(
+    `${found.length} organizations with defence-program grants or National Defence contracts; ${fresh.length} not yet in research/ → ${file}`,
+  );
+});

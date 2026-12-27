@@ -110,6 +110,49 @@ describe("owner review (synthetic corpora only)", () => {
     ])
       expect(() => reviewRecords(r, { ids: ["a_legal"], reviewer, at: AT })).toThrow(/cannot sign/);
   });
+  it.each([
+    [
+      "record",
+      "a_legal",
+      `  - { id: a_legal, predicate: legal_name, value: Other Inc., src: ["src_gamma#about"] }\nrounds:\n`,
+    ],
+    [
+      "disclosure",
+      "fin_gamma_b",
+      `rounds:
+  - id: fin_gamma_0
+    eventState: announced
+    roundLabelAsStated: Seed
+    stage: seed
+    instrument: equity
+    proceeds: primary
+    participantsCompleteness: unknown
+    src: ["src_gamma#para 1"]
+    disclosures:
+      - { id: d_same, date: "2024-06", kind: single, amountBasis: cumulative_round_total,
+          amount: { amount: "1000000", currency: CAD, disclosure: disclosed, asStated: "$1M" } }
+  - id: fin_gamma_b
+    eventState: announced
+    roundLabelAsStated: Series B
+    stage: series_b
+    instrument: equity
+    proceeds: primary
+    participantsCompleteness: unknown
+    src: ["src_gamma#para 3"]
+    disclosures:
+      - { id: d_same, date: "2026-06", kind: single, amountBasis: cumulative_round_total,
+          amount: { amount: "2000000", currency: CAD, disclosure: disclosed, asStated: "$2M" } }
+`,
+    ],
+  ])("refuses a %s whose ID another one has, writing nothing", (_kind, id, added) => {
+    const r = setup();
+    const file = join(r, "orgs", "gamma.yaml");
+    const text = ORG.replace("rounds:\n", () => added);
+    writeFileSync(file, text);
+    expect(loadResearchCorpus(r).corpus).not.toBeNull();
+    expect(() => reviewRecords(r, { ids: [id], reviewer: "owner", at: AT })).toThrow(/reverted/);
+    expect(readFileSync(file, "utf8")).toBe(text);
+  });
   it("refuses a record that fails its evidence rule, and unknown IDs, writing nothing", () => {
     const r = setup();
     const before = readFileSync(join(r, "orgs", "gamma.yaml"), "utf8");

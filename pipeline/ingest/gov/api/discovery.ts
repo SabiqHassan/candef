@@ -1,114 +1,181 @@
-import { readCsv } from "../csv";
-import { validateHeader } from "../tbs";
-import type { DatasetKind } from "../tbs";
+import { z } from "zod";
 import { businessNumberRoot, nameKey, nameKeys } from "../../../research/names";
-import { columnsFor, locatorFor, project } from "./rows";
-import { pageBudget } from "./client";
-import type { ApiRecord, PageOptions, SearchPort } from "./client";
+import { readCsv } from "../csv";
+import { rowLocator } from "../locators";
+import { isIndividual, recipientNames, sourceColumns, toRow, validateHeader } from "../tbs";
+import type { Cells, DatasetKind } from "../tbs";
+import { titleKey, type ApiRecord, type MetadataPort, type SearchPort } from "./client";
 
-export type CsvInput = AsyncIterable<string | Buffer>;
-export interface LocalSummary {
-  rows: number;
-  newestPeriod: string | null;
-  hasReportingPeriod: boolean;
-  blankReportingPeriods: number;
-  invalidReportingPeriods: number;
+type CsvInput = AsyncIterable<string | Buffer>;
+export interface PageOptions {
+  maxPages: number;
+  limit: number;
 }
-export function periodKey(value: string): number {
-  const m = /^(\d{4})-(\d{4})-Q([1-4])$/.exec(value);
-  if (!m || Number(m[2]) !== Number(m[1]) + 1)
+const allPages: PageOptions = { maxPages: 50, limit: 1000 };
+
+/** An API row as the importer's allowlisted cells; a value that JSON may have altered is refused. */
+function project(kind: DatasetKind, raw: ApiRecord): Cells {
+  return Object.fromEntries(
+    sourceColumns[kind].map((column) => {
+      const value = raw[column] ?? "";
+      const exact =
+        typeof value === "number"
+          ? Number.isFinite(value) && (!Number.isInteger(value) || Number.isSafeInteger(value))
+          : ["string", "boolean"].includes(typeof value);
+      if (!exact) throw new Error(`Unsupported API cell in ${column}`);
+      return [column, String(value)];
+    }),
+  );
+}
+export const locatorFor = (kind: DatasetKind, raw: ApiRecord): string =>
+  rowLocator(kind, toRow[kind](project(kind, raw)));
+
+// Live catalogue titles confirmed by package_show on 2026-10-16: contracts package
+// d8f85d91-7dec-4fd1-8055-483b77225d8b (datastore resource fac950c0-00d5-4ec1-a4d3-9cbebf98a305,
+// "Contracts over $10,000"); grants package 432527ab-7aac-45b5-81d6-7597107a7013 (resource
+// 1d15a62f-5656-49ad-8c88-f40ce689d831).
+export const PACKAGE_TITLES = {
+  contracts: "Proactive Publication - Contracts",
+  grants: "Proactive Disclosure - Grants and Contributions",
+};
+/** Package IDs/slugs are operator inputs. Never bless a supplied resource UUID without metadata. */
+export async function discoverResource(
+  client: MetadataPort,
+  kind: DatasetKind,
+  packageId: string,
+  resourceId?: string,
+) {
+  const metadata = await client.packageShow(packageId);
+  if (titleKey(metadata.title) !== titleKey(PACKAGE_TITLES[kind]))
+    throw new Error(`${kind}: package title does not identify the requested dataset`);
+  const candidates = metadata.resources.filter(
+    (r) => r.datastore_active === true && (!resourceId || r.id === resourceId),
+  );
+  if (!candidates.length || candidates.length > 8)
+    throw new Error(`${kind}: no bounded, active datastore resource candidates in package_show`);
+  const matches = [];
+  for (const { id } of candidates) {
+    const { fields, total } = await client.search(id, { limit: 0 });
+    const ids = new Set(fields.map((f) => f.id));
+    if (ids.size !== fields.length) throw new Error("Duplicate API schema fields");
+    if ([...sourceColumns[kind], "_id"].every((column) => ids.has(column)))
+      matches.push({
+        id,
+        packageId: metadata.id,
+        fields,
+        total,
+        hasReportingPeriod: ids.has("reporting_period"),
+        nonTextFingerprintFields: fields
+          .filter((f) => sourceColumns[kind].includes(f.id) && f.type !== "text")
+          .map((f) => f.id),
+        confirmedBy: "package_show membership/title + datastore_search limit=0 field schema",
+      });
+  }
+  if (matches.length !== 1)
     throw new Error(
-      "Invalid reporting_period; expected YYYY-YYYY-Q1 through Q4 with consecutive years",
+      `${kind}: ambiguous resource or missing importer fingerprint fields/_id; provide a resource ID from package_show`,
     );
-  return Number(m[1]) * 4 + Number(m[3]);
+  return matches[0]!;
+}
+
+/** Reads whole pages in order; `complete` once the total the server states has been read. */
+export async function* readPages(
+  client: SearchPort,
+  resource: string,
+  fields: string[],
+  sort: string,
+  { maxPages, limit }: PageOptions,
+) {
+  const ids = new Set<unknown>();
+  let total: number | null = null;
+  for (let pages = 1; pages <= maxPages; pages++) {
+    const page = await client.search(resource, { fields, sort, offset: ids.size, limit });
+    if (total !== null && total !== page.total)
+      throw new Error("API total changed during paging; rerun discovery");
+    total = page.total;
+    for (const { _id: id } of page.records) {
+      if (!Number.isSafeInteger(id) || ids.has(id))
+        throw new Error("Invalid or repeated API _id during paging");
+      ids.add(id);
+    }
+    const complete = ids.size >= total;
+    yield { records: page.records, total, pages, complete };
+    if (complete) return;
+    if (!page.records.length) throw new Error("Empty page before API total");
+  }
 }
 async function* localRecords(
   kind: DatasetKind,
   input: CsvInput,
+  columns: readonly string[],
   onHeader?: (headers: string[]) => void,
-  summaryOnly = false,
 ) {
   let seen = false;
-  const allowed = new Set(
-    summaryOnly ? ["reporting_period"] : [...columnsFor(kind), "reporting_period"],
-  );
-  for await (const row of readCsv(
+  yield* readCsv(
     input,
     (headers) => {
       validateHeader(kind, headers);
       seen = true;
       onHeader?.(headers);
     },
-    (h) => allowed.has(h),
-  ))
-    yield row;
+    (header) => columns.includes(header),
+  );
   if (!seen) throw new Error(`${kind}: local CSV has no header`);
 }
-export async function inspectLocal(kind: DatasetKind, input: CsvInput): Promise<LocalSummary> {
-  const summary: LocalSummary = {
+
+const invalidPeriod =
+  "Invalid reporting_period; expected YYYY-YYYY-Q1 through Q4 with consecutive years";
+export function periodKey(value: string): number {
+  const [, from, to, quarter] = /^(\d{4})-(\d{4})-Q([1-4])$/.exec(value) ?? [];
+  if (Number(to) !== Number(from) + 1) throw new Error(invalidPeriod);
+  return Number(from) * 4 + Number(quarter);
+}
+export async function inspectLocal(kind: DatasetKind, input: CsvInput) {
+  const summary = {
     rows: 0,
-    newestPeriod: null,
+    newestPeriod: null as string | null,
     hasReportingPeriod: false,
     blankReportingPeriods: 0,
     invalidReportingPeriods: 0,
   };
-  for await (const row of localRecords(
-    kind,
-    input,
-    (headers) => {
-      summary.hasReportingPeriod = headers.includes("reporting_period");
-    },
-    true,
-  )) {
+  let newest = -Infinity;
+  const records = localRecords(kind, input, ["reporting_period"], (headers) => {
+    summary.hasReportingPeriod = headers.includes("reporting_period");
+  });
+  for await (const row of records) {
     summary.rows++;
     if (!summary.hasReportingPeriod) continue;
-    const period = row.reporting_period?.trim() ?? "";
+    const period = row.reporting_period!.trim();
     if (!period) {
       summary.blankReportingPeriods++;
       continue;
     }
-    let key: number;
     try {
-      key = periodKey(period);
+      const key = periodKey(period);
+      if (key > newest) {
+        newest = key;
+        summary.newestPeriod = period;
+      }
     } catch {
       summary.invalidReportingPeriods++;
-      continue;
     }
-    if (summary.newestPeriod === null || key > periodKey(summary.newestPeriod))
-      summary.newestPeriod = period;
   }
   return summary;
 }
-interface Lead {
-  locator: string;
-}
-interface NewRowsResult {
-  status: "ok" | "unsupported";
-  reason?: string;
-  complete: boolean;
-  apiScanComplete: boolean;
-  localPeriodsComplete: boolean;
-  threshold: string;
-  total: number | null;
-  pages: number;
-  matched: number;
-  skippedIndividuals: number;
-  counts: { department: string; period: string; count: number }[];
-  leads: (Lead & { department: string; period: string })[];
-}
+type LocalSummary = Awaited<ReturnType<typeof inspectLocal>>;
+
 export async function newRows(
   client: SearchPort,
   resource: string,
   kind: DatasetKind,
   local: LocalSummary,
   since: string,
-  options: PageOptions = {},
-): Promise<NewRowsResult> {
-  const budget = pageBudget(options),
-    sinceKey = periodKey(since);
+  options = allPages,
+) {
+  const { newestPeriod } = local;
   const threshold =
-    local.newestPeriod && periodKey(local.newestPeriod) > sinceKey ? local.newestPeriod : since;
-  const result: NewRowsResult = {
+    newestPeriod && periodKey(newestPeriod) > periodKey(since) ? newestPeriod : since;
+  const result = {
     status: "ok",
     complete: false,
     apiScanComplete: false,
@@ -117,146 +184,97 @@ export async function newRows(
       local.blankReportingPeriods === 0 &&
       local.invalidReportingPeriods === 0,
     threshold,
-    total: null,
+    total: null as number | null,
     pages: 0,
     matched: 0,
     skippedIndividuals: 0,
-    counts: [],
-    leads: [],
+    counts: [] as { department: string; period: string; count: number }[],
+    leads: [] as { department: string; period: string; locator: string }[],
   };
-  if (!local.hasReportingPeriod)
+  if (!newestPeriod)
     return {
       ...result,
       status: "unsupported",
-      reason:
-        "Local CSV has no reporting_period. Dates are not substituted for publication periods.",
+      reason: local.hasReportingPeriod
+        ? "Local CSV has no nonblank reporting_period; no local newest period can be established."
+        : "Local CSV has no reporting_period. Dates are not substituted for publication periods.",
     };
-  if (!local.newestPeriod)
-    return {
-      ...result,
-      status: "unsupported",
-      reason:
-        "Local CSV has no nonblank reporting_period; no local newest period can be established.",
-    };
-  const counts = new Map<string, { department: string; period: string; count: number }>();
-  let offset = 0,
-    previous = Infinity;
-  const ids = new Set<number>();
-  for (let p = 0; p < budget; p++) {
-    const page = await client.search(resource, {
-      fields: [...new Set([...columnsFor(kind), "reporting_period", "_id"])],
-      sort: "reporting_period desc, _id asc",
-      offset,
-      limit: options.limit ?? 1000,
-    });
-    if (result.total !== null && result.total !== page.total)
-      throw new Error("API total changed during paging; rerun discovery");
+  const fields = [...new Set([...sourceColumns[kind], "reporting_period", "_id"])];
+  const sort = "reporting_period desc, _id asc";
+  let previous = Infinity;
+  for await (const page of readPages(client, resource, fields, sort, options)) {
     result.total = page.total;
-    result.pages++;
-    let atBoundary = false;
+    result.pages = page.pages;
+    result.apiScanComplete = page.complete;
     for (const raw of page.records) {
-      checkId(raw, ids);
       const period = typeof raw.reporting_period === "string" ? raw.reporting_period.trim() : "";
       const key = periodKey(period);
       if (key > previous) throw new Error("API reporting_period sort is not monotonic");
       previous = key;
       if (key <= periodKey(threshold)) {
-        atBoundary = true;
+        result.apiScanComplete = true;
         continue;
       }
-      if (kind === "grants" && String(raw.recipient_type ?? "").trim() === "P") {
+      if (isIndividual(kind, raw)) {
         result.skippedIndividuals++;
         continue;
       }
       const department = String(raw.owner_org ?? "").trim();
       if (!department) throw new Error("API row lacks department; counts cannot be attributed");
       result.leads.push({ department, period, locator: locatorFor(kind, raw) });
-      const countKey = JSON.stringify([department, period]);
-      const counter = counts.get(countKey) ?? { department, period, count: 0 };
-      counter.count++;
-      counts.set(countKey, counter);
+      const counter = result.counts.find((c) => c.department === department && c.period === period);
+      if (counter) counter.count++;
+      else result.counts.push({ department, period, count: 1 });
       result.matched++;
     }
-    offset += page.records.length;
-    if (atBoundary || offset >= page.total) {
-      result.apiScanComplete = true;
-      break;
-    }
-    if (!page.records.length) throw new Error("Empty page before API total");
+    if (result.apiScanComplete) break;
   }
-  result.counts = [...counts.values()].sort(
+  result.counts.sort(
     (a, b) => a.department.localeCompare(b.department) || periodKey(a.period) - periodKey(b.period),
   );
   result.complete = result.apiScanComplete && result.localPeriodsComplete;
   return result;
 }
 
-export interface Query {
-  index: number;
-  kind: "name" | "businessNumber";
-  key: string | null;
-  status: "valid" | "invalid";
-}
-export function parseQueries(input: unknown): Query[] {
+const looksLikeBn = (text: string) => /^[\d\s-]+$|^\s*\d{9}/.test(text);
+const QueryInputs = z.array(
+  z.union([
+    z
+      .string()
+      .transform((text): { name: string } | { businessNumber: string } =>
+        looksLikeBn(text) ? { businessNumber: text } : { name: text },
+      ),
+    z.strictObject({ name: z.string() }),
+    z.strictObject({ businessNumber: z.string() }),
+  ]),
+);
+export function parseQueries(input: unknown) {
   if (!Array.isArray(input) || input.length > 1000)
     throw new Error("--names must contain a JSON list of at most 1000 names or business numbers");
-  return input.map((entry: unknown, index) => {
-    let value: string, kind: Query["kind"];
-    if (typeof entry === "string") {
-      value = entry;
-      kind = /^[\d\s-]+$/.test(value) || /^\s*\d{9}/.test(value) ? "businessNumber" : "name";
-    } else if (
-      entry &&
-      typeof entry === "object" &&
-      !Array.isArray(entry) &&
-      Object.keys(entry).length === 1 &&
-      "name" in entry &&
-      typeof entry.name === "string"
-    ) {
-      value = entry.name;
-      kind = "name";
-    } else if (
-      entry &&
-      typeof entry === "object" &&
-      !Array.isArray(entry) &&
-      Object.keys(entry).length === 1 &&
-      "businessNumber" in entry &&
-      typeof entry.businessNumber === "string"
-    ) {
-      value = entry.businessNumber;
-      kind = "businessNumber";
-    } else
-      throw new Error(
-        "Each query must be a string, {name: string}, or {businessNumber: string}; numeric JSON values are not accepted",
-      );
-    const key = kind === "businessNumber" ? businessNumberRoot(value) : nameKey(value) || null;
-    return { index, kind, key, status: key === null ? "invalid" : "valid" };
-  });
-}
-function invalidBn(kind: DatasetKind, row: ApiRecord) {
-  const bn = row.recipient_business_number;
-  return (
-    kind === "grants" &&
-    bn !== undefined &&
-    bn !== null &&
-    String(bn).trim() !== "" &&
-    !businessNumberRoot(String(bn))
+  const parsed = QueryInputs.safeParse(input);
+  if (!parsed.success)
+    throw new Error(
+      "Each query must be a string, {name: string}, or {businessNumber: string}; numeric JSON values are not accepted",
+    );
+  return parsed.data.map((query, index) =>
+    "name" in query
+      ? { index, kind: "name", key: nameKey(query.name) || null }
+      : { index, kind: "businessNumber", key: businessNumberRoot(query.businessNumber) },
   );
 }
-function matches(kind: DatasetKind, row: Record<string, string>, query: Query) {
-  if (!query.key) return false;
-  if (query.kind === "businessNumber")
-    return kind === "grants" && businessNumberRoot(row.recipient_business_number) === query.key;
-  const names =
-    kind === "contracts"
-      ? [row.vendor_name ?? ""]
-      : [row.recipient_legal_name ?? "", row.recipient_operating_name ?? ""];
-  return names.some((name) => nameKeys(name).includes(query.key!));
+type Query = ReturnType<typeof parseQueries>[number];
+
+function invalidBn(kind: DatasetKind, row: ApiRecord): boolean {
+  const bn = String(row.recipient_business_number ?? "");
+  return kind === "grants" && bn.trim() !== "" && !businessNumberRoot(bn);
 }
-function checkId(row: ApiRecord, ids: Set<number>) {
-  if (typeof row._id !== "number" || !Number.isSafeInteger(row._id) || ids.has(row._id))
-    throw new Error("Invalid or repeated API _id during paging");
-  ids.add(row._id);
+/** The queries a row answers; nothing is matched by part of a name. */
+function matching(kind: DatasetKind, row: Cells, queries: Query[]): Query[] {
+  const names = new Set(recipientNames(kind, row).flatMap(nameKeys));
+  const bn = kind === "grants" ? businessNumberRoot(row.recipient_business_number ?? "") : null;
+  return queries.filter(
+    (q) => q.key !== null && (q.kind === "name" ? names.has(q.key) : q.key === bn),
+  );
 }
 export async function lookup(
   client: SearchPort,
@@ -264,90 +282,69 @@ export async function lookup(
   kind: DatasetKind,
   local: CsvInput,
   queries: Query[],
-  options: PageOptions = {},
+  options = allPages,
 ) {
-  const budget = pageBudget(options);
   const hits = queries.map(() => [] as string[]);
-  let total: number | null = null,
-    pages = 0,
-    offset = 0,
-    complete = false,
-    invalidBusinessNumberRows = 0,
-    skippedIndividuals = 0;
-  const ids = new Set<number>();
-  for (let p = 0; p < budget; p++) {
-    const page = await client.search(resource, {
-      fields: [...columnsFor(kind), "_id"],
-      sort: "_id asc",
-      offset,
-      limit: options.limit ?? 1000,
-    });
-    if (total !== null && page.total !== total)
-      throw new Error("API total changed during paging; rerun discovery");
-    total = page.total;
-    pages++;
+  const result = {
+    total: null as number | null,
+    pages: 0,
+    complete: false,
+    localRows: 0,
+    invalidBusinessNumberRows: 0,
+    invalidLocalBusinessNumberRows: 0,
+    skippedIndividuals: 0,
+    businessNumberFieldAvailable: kind === "grants",
+  };
+  const fields = [...sourceColumns[kind], "_id"];
+  for await (const page of readPages(client, resource, fields, "_id asc", options)) {
+    result.total = page.total;
+    result.pages = page.pages;
+    result.complete = page.complete;
     for (const raw of page.records) {
-      checkId(raw, ids);
-      if (kind === "grants" && String(raw.recipient_type ?? "").trim() === "P") {
-        skippedIndividuals++;
+      if (isIndividual(kind, raw)) {
+        result.skippedIndividuals++;
         continue;
       }
       if (invalidBn(kind, raw)) {
-        invalidBusinessNumberRows++;
+        result.invalidBusinessNumberRows++;
         continue;
       }
-      const row = project(kind, raw);
-      let locator: string | undefined;
-      queries.forEach((query, i) => {
-        if (matches(kind, row, query)) {
-          locator ??= locatorFor(kind, raw);
-          hits[i]!.push(locator);
-        }
-      });
+      const matched = matching(kind, project(kind, raw), queries);
+      if (!matched.length) continue;
+      const locator = locatorFor(kind, raw);
+      for (const { index } of matched) hits[index]!.push(locator);
     }
-    offset += page.records.length;
-    if (offset >= page.total) {
-      complete = true;
-      break;
-    }
-    if (!page.records.length) throw new Error("Empty page before API total");
   }
-  const needed = new Set(hits.flat()),
-    present = new Set<string>();
-  let localRows = 0,
-    invalidLocalBusinessNumberRows = 0;
-  for await (const row of localRecords(kind, local)) {
-    localRows++;
-    if (kind === "grants" && row.recipient_type?.trim() === "P") continue;
+  const needed = new Set(hits.flat());
+  const present = new Set<string>();
+  for await (const row of localRecords(kind, local, sourceColumns[kind])) {
+    result.localRows++;
+    if (isIndividual(kind, row)) continue;
     if (invalidBn(kind, row)) {
-      invalidLocalBusinessNumberRows++;
+      result.invalidLocalBusinessNumberRows++;
       continue;
     }
-    if (!queries.some((query) => matches(kind, row, query))) continue;
+    if (!matching(kind, row, queries).length) continue;
     const locator = locatorFor(kind, row);
     if (needed.has(locator)) present.add(locator);
   }
+  const statusOf = (query: Query) => {
+    if (query.key === null) return "invalid";
+    return query.kind === "businessNumber" && kind === "contracts" ? "unsupported" : "valid";
+  };
   return {
-    total,
-    pages,
-    complete,
-    localRows,
-    invalidBusinessNumberRows,
-    invalidLocalBusinessNumberRows,
-    skippedIndividuals,
-    businessNumberFieldAvailable: kind === "grants",
-    queries: queries.map((query, i) => ({
-      index: query.index,
-      kind: query.kind,
-      status:
-        query.status === "valid" && query.kind === "businessNumber" && kind === "contracts"
-          ? "unsupported"
-          : query.status,
-      apiMatches: hits[i]!.length,
-      alreadyInLocal: hits[i]!.filter((locator) => present.has(locator)).length,
-      notInLocal: hits[i]!.filter((locator) => !present.has(locator)).map((locator) => ({
-        locator,
-      })),
-    })),
+    ...result,
+    queries: queries.map((query) => {
+      const matches = hits[query.index]!;
+      const missing = matches.filter((locator) => !present.has(locator));
+      return {
+        index: query.index,
+        kind: query.kind,
+        status: statusOf(query),
+        apiMatches: matches.length,
+        alreadyInLocal: matches.length - missing.length,
+        notInLocal: missing.map((locator) => ({ locator })),
+      };
+    }),
   };
 }

@@ -156,6 +156,36 @@ describe("read-only migration planning", () => {
     expect(resolveAlias(oldId, plan.aliases)).toEqual(result.agreements.map((a) => a.id).sort());
     expect(plan.aliases.find((a) => a.from === oldId)?.to).toHaveLength(2);
   });
+  it("merges several old records into one new one and withholds many-to-many changes", () => {
+    const [a, b] = ["fictional-a", "fictional-b"].map((ref) => ({
+      ...grant(ref, "100"),
+      externalIds: [],
+      evidence: [],
+    }));
+    const incoming = { ...a!, id: "agr_new" };
+    const identity = (id: string) => ({
+      id,
+      legacyIds: [a!.id, b!.id],
+      rowIds: [],
+      key: id,
+      reason: "fictional",
+    });
+    const merge = planMigration([a!, b!], [incoming], [identity("agr_new")]);
+    expect(merge.changes[0]).toMatchObject({ action: "merge", newIds: ["agr_new"] });
+    expect(merge.aliases.map((x) => x.to)).toEqual([["agr_new"], ["agr_new"], ["agr_new"]]);
+    const many = planMigration(
+      [a!, b!],
+      [incoming, { ...incoming, id: "agr_new2" }],
+      [identity("agr_new"), identity("agr_new2")],
+    );
+    expect(many.changes[0]).toMatchObject({
+      action: "candidate",
+      reason: "Many-to-many identity change requires explicit human reconciliation",
+    });
+    expect(many.aliases.map((x) => x.reason)).toEqual(
+      Array(2).fill("unchanged; migration withheld"),
+    );
+  });
   it("flags reviewed records without copying or altering their approval", () => {
     const current = grant("fictional-a", "100");
     // A sentinel input simulates the presence of an owner block; no review-writing API is used.

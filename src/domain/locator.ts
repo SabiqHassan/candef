@@ -6,17 +6,11 @@
  * (`ref_number=…;amendment_number=0 (prog_name_en)`) are decoded without URL-decoding; anything else
  * returns null so the caller shows the raw text. Browser-safe: no Node imports.
  */
-
 import type { OrgView } from "./schema/snapshot";
 
-export interface LocatorField {
-  label: string;
-  value: string;
-}
-
-export interface DecodedLocator {
+interface DecodedLocator {
   form: "contract" | "grant";
-  fields: LocatorField[];
+  fields: { label: string; value: string }[];
   /** The row's SHA-256 fingerprint, shown on demand. */
   fingerprint: string | null;
   raw: string;
@@ -68,64 +62,41 @@ export function decodeGovLocator(
   locator: string,
   departments: DepartmentLookup = () => undefined,
 ): DecodedLocator | null {
-  const raw = locator;
-  let body = locator.trim();
   // Older locators name the columns read in a trailing parenthesis.
-  let columns: string | null = null;
-  const paren = /\s+\(([^()]*)\)$/.exec(body);
-  if (paren) {
-    columns = paren[1]!;
-    body = body.slice(0, paren.index);
-  }
+  const [, body = "", columns] = /^(.*?)(?:\s+\(([^()]*)\))?$/s.exec(locator.trim()) ?? [];
   const versioned = /(^|;)locator_version=/.test(body);
-  const pairs: [string, string][] = [];
+  const values = new Map<string, string>();
   for (const part of body.split(";")) {
     const at = part.indexOf("=");
-    if (at < 1) return null;
     const key = part.slice(0, at).trim();
-    let value = part.slice(at + 1).trim();
-    if (pairs.some(([k]) => k === key)) return null;
-    if (versioned) {
-      try {
-        value = decodeURIComponent(value);
-      } catch {
-        return null;
-      }
+    if (at < 1 || values.has(key)) return null;
+    const value = part.slice(at + 1).trim();
+    try {
+      values.set(key, versioned ? decodeURIComponent(value) : value);
+    } catch {
+      return null;
     }
-    pairs.push([key, value]);
   }
-  const map = new Map(pairs);
-  const form = map.has("reference_number") ? "contract" : map.has("ref_number") ? "grant" : null;
-  if (!form) return null;
-  if (versioned && map.get("locator_version") !== "1") return null;
-  const fingerprint = map.get("row_sha256") ?? null;
+  if (!values.has("reference_number") && !values.has("ref_number")) return null;
+  if (versioned && values.get("locator_version") !== "1") return null;
+  const fingerprint = values.get("row_sha256") ?? null;
   if (fingerprint !== null && !/^[a-f0-9]{64}$/.test(fingerprint)) return null;
+  const form = values.has("reference_number") ? "contract" : "grant";
+  values.delete("locator_version");
+  values.delete("row_sha256");
 
-  const fields: LocatorField[] = [];
-  for (const [key, value] of pairs) {
-    if (key === "locator_version" || key === "row_sha256") continue;
-    if (key === "owner_org") {
-      const name = departments(value);
-      fields.push({ label: LABEL[key]!, value: name ? `${name} (${value})` : value });
-      continue;
-    }
-    if (key === "amendment_number") {
-      fields.push({ label: LABEL[key]!, value: value === "0" ? "0 (original agreement)" : value });
-      continue;
-    }
-    fields.push({ label: LABEL[key] ?? key, value });
-    if (key === "reference_number" || key === "ref_number") {
-      const period = reportingPeriod(value);
-      if (period) fields.push({ label: "Reporting period", value: period });
-    }
+  const fields = [...values].flatMap(([key, value]) => {
+    const label = LABEL[key] ?? key;
+    const department = key === "owner_org" && departments(value);
+    if (department) return [{ label, value: `${department} (${value})` }];
+    if (key === "amendment_number" && value === "0")
+      return [{ label, value: "0 (original agreement)" }];
+    const period = /^ref(erence)?_number$/.test(key) && reportingPeriod(value);
+    return [{ label, value }, ...(period ? [{ label: "Reporting period", value: period }] : [])];
+  });
+  if (columns !== undefined) {
+    const names = columns.split(/\s*,\s*/).map((c) => COLUMN[c] ?? c);
+    fields.push({ label: "Fields read", value: names.join(", ") });
   }
-  if (columns !== null)
-    fields.push({
-      label: "Fields read",
-      value: columns
-        .split(/\s*,\s*/)
-        .map((c) => COLUMN[c] ?? c)
-        .join(", "),
-    });
-  return { form, fields, fingerprint, raw };
+  return { form, fields, fingerprint, raw: locator };
 }

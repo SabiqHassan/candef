@@ -1,17 +1,47 @@
 import { randomUUID } from "node:crypto";
-import { lstat, rename, unlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+
+/** For `.catch`: a missing file is undefined; any other failure is still thrown. */
+export function ignoreMissing(error: NodeJS.ErrnoException): undefined {
+  if (error.code !== "ENOENT") throw error;
+}
+
+/** Where a path that may not exist yet really is, with junctions and symbolic links resolved. */
+export async function physicalPath(path: string): Promise<string> {
+  const real = await realpath(path).catch((error: NodeJS.ErrnoException) => {
+    if (dirname(path) === path) throw error;
+    return ignoreMissing(error);
+  });
+  return real ?? join(await physicalPath(dirname(path)), basename(path));
+}
+
+/**
+ * Where an output folder really is. It must be inside research-cache/, or inside the named folder of
+ * it, both as written and with links resolved.
+ */
+export async function assertCacheDir(root: string, output: string, folder = ""): Promise<string> {
+  const isInside = (base: string, path: string) => {
+    const rel = relative(base, path);
+    return rel !== "" && rel.split(sep)[0] !== ".." && !isAbsolute(rel);
+  };
+  const cache = resolve(root, "research-cache");
+  const target = resolve(root, output);
+  if (!isInside(cache, target)) throw new Error("--out must be inside research-cache/");
+  const physical = await physicalPath(target);
+  // A linked research-cache root itself must not alias the research corpus or another directory.
+  if ((await physicalPath(cache)) !== cache || !isInside(cache, physical))
+    throw new Error("--out must resolve inside the actual research-cache/ directory");
+  const base = await physicalPath(join(cache, folder));
+  if (physical !== base && !isInside(base, physical))
+    throw new Error(`--out must be inside research-cache/${folder}/`);
+  return physical;
+}
 
 async function assertRegularOutput(path: string): Promise<void> {
-  try {
-    const stat = await lstat(path);
-    if (stat.isSymbolicLink()) throw new Error(`Refusing linked output: ${path}`);
-    if (!stat.isFile()) throw new Error(`Refusing non-file output: ${path}`);
-  } catch (error) {
-    if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT")
-      return;
-    throw error;
-  }
+  const stat = await lstat(path).catch(ignoreMissing);
+  if (stat?.isSymbolicLink()) throw new Error(`Refusing linked output: ${path}`);
+  if (stat && !stat.isFile()) throw new Error(`Refusing non-file output: ${path}`);
 }
 
 /** Replace directory entries instead of following existing symbolic or hard links. */
@@ -28,15 +58,7 @@ export async function writeReviewOutputs(
       await assertRegularOutput(target);
       await rename(temporary, target);
     } finally {
-      await unlink(temporary).catch((error: unknown) => {
-        if (
-          typeof error !== "object" ||
-          error === null ||
-          !("code" in error) ||
-          error.code !== "ENOENT"
-        )
-          throw error;
-      });
+      await rm(temporary, { force: true });
     }
   }
 }

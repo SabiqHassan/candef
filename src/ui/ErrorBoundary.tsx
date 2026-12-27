@@ -45,8 +45,9 @@ export class ErrorBoundary extends Component<
             other pages still work.
           </p>
           <p>
-            <a href="/">Return to the explorer</a> · <a href="/methodology">Coverage and method</a>{" "}
-            ·{" "}
+            {/* Plain links with the site's base path: the outermost boundary sits outside the router. */}
+            <a href={import.meta.env.BASE_URL}>Return to the explorer</a> ·{" "}
+            <a href={`${import.meta.env.BASE_URL}methodology`}>Coverage and method</a> ·{" "}
             <button type="button" className="boot-action" onClick={() => window.location.reload()}>
               Reload this page
             </button>

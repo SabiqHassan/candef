@@ -14,10 +14,12 @@ import {
   mediumGroup,
   type TriageInfo,
 } from "./leadIndex";
-import type { CompanyProfile, ProfileLine } from "./profiles";
-import { TAG_IDS, defenceTextMatch, tagLines } from "./tags";
+import type { LeadLine } from "../../../../src/domain/leads/search";
+import { TAG_IDS } from "../../../../src/domain/leads/vocabulary";
+import type { CompanyProfile } from "./profiles";
+import { defenceTextMatch, tagLines } from "./tags";
 
-const line = (o: Partial<ProfileLine>): ProfileLine => ({
+const line = (o: Partial<LeadLine>): LeadLine => ({
   kind: "contract",
   date: "2024-05-01",
   department: "National Defence",
@@ -30,7 +32,7 @@ const line = (o: Partial<ProfileLine>): ProfileLine => ({
   ...o,
 });
 
-const profile = (lines: ProfileLine[], o: Partial<CompanyProfile> = {}): CompanyProfile => {
+const profile = (lines: LeadLine[], o: Partial<CompanyProfile> = {}): CompanyProfile => {
   const contracts = lines.filter((l) => l.kind === "contract");
   const grants = lines.filter((l) => l.kind === "grant");
   return {
@@ -66,8 +68,8 @@ const judge = (verdict: TriageInfo["verdict"]): TriageInfo => ({
   status: verdict === "no" ? "out" : "in",
 });
 const rules = (p: CompanyProfile, t: TriageInfo | null = judge("no"), known?: Set<string>) =>
-  assignTier(p, t, known ? { businessNumbers: known } : undefined);
-const grant = (o: Partial<ProfileLine> = {}) =>
+  assignTier(p, t, known ? known : undefined);
+const grant = (o: Partial<LeadLine> = {}) =>
   line({ kind: "grant", ownerOrg: "ic", department: "ISED", description: "A project", ...o });
 
 describe("tier A rules", () => {
@@ -130,7 +132,7 @@ describe("tier A rules", () => {
       "Conference space and facilities",
       "Office furniture and furnishings, including parts",
     ])
-      expect(isStrongCategory(c), c).toBe(false);
+      expect(isStrongCategory(c, "dnd-mdn"), c).toBe(false);
   });
 
   it("rule 3: MEDIUM category needs National Defence/Space Agency and size or breadth", () => {
@@ -328,8 +330,9 @@ describe("buildIndex", () => {
       profile([line({})], { key: "k2", name: "Two" }),
       profile([grant({ title: "bakery" })], { key: "k3", name: "Three" }),
     ];
+    // Blank lines are skipped, but count towards the offsets.
     const pfile = join(dir, "profiles.jsonl");
-    await writeFile(pfile, ps.map((p) => JSON.stringify(p)).join("\n") + "\n");
+    await writeFile(pfile, ps.map((p) => JSON.stringify(p)).join("\n\n") + "\n\n");
     const tfile = join(dir, "triage.jsonl");
     await writeFile(
       tfile,

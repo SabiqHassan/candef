@@ -10,90 +10,88 @@
  * negative amendments), grants vs procurement, undisclosed amounts, unconfirmed leads,
  * not-researched topics, disputed values, subsidiaries, acquisitions and public companies.
  */
-import { sealDemoCorpus } from "../compile/hash";
+import { fold } from "../../src/domain/search";
 import type {
-  Acquisition,
-  Agreement,
   Assertion,
   Corpus,
   Disclosure,
-  DisclosureRow,
   Evidence,
-  FinancingRound,
   Money,
   Organization,
   Participation,
-  Program,
-  Provenance,
   ResearchAttempt,
-  Source,
-  TaxonomyNode,
 } from "../../src/domain/schema/corpus";
-
-export interface DemoOptions {
-  seed?: number;
-  companies?: number;
-}
+import { sealDemoCorpus } from "../compile/hash";
+import { originalRow, party, random, recorder, statement, TODAY } from "./records";
 
 /** Eligible segments (PRODUCT.md §1) with subsectors used for layout and filtering. */
-export const DEMO_TAXONOMY: { id: string; label: string; definition: string; subs: string[] }[] = [
+const TAXONOMY = [
   {
     id: "cyber",
     label: "Cybersecurity",
     definition: "Cybersecurity and secure enterprise infrastructure.",
+    weight: 16,
     subs: ["Identity and access", "Threat detection", "Secure infrastructure"],
   },
   {
     id: "comms",
     label: "Communications",
     definition: "Communications and networking.",
+    weight: 12,
     subs: ["Secure networking", "Radio and spectrum", "Mesh and edge"],
   },
   {
     id: "space",
     label: "Space and earth observation",
     definition: "Space, satellites and earth observation.",
+    weight: 14,
     subs: ["Satellite communications", "Earth observation", "Space hardware"],
   },
   {
     id: "logistics",
     label: "Logistics",
     definition: "Logistics and supply-chain technology.",
+    weight: 8,
     subs: ["Supply-chain visibility", "Fleet and maintenance"],
   },
   {
     id: "sensors",
     label: "Sensors",
     definition: "Sensors and environmental monitoring with documented security applications.",
+    weight: 9,
     subs: ["Maritime sensing", "Optical and RF sensing"],
   },
   {
     id: "robotics",
     label: "Robotics and automation",
     definition: "Non-weaponized robotics and industrial automation.",
+    weight: 10,
     subs: ["Autonomous mobile robots", "Inspection robotics"],
   },
   {
     id: "materials",
     label: "Advanced materials",
     definition: "Advanced materials and manufacturing.",
+    weight: 8,
     subs: ["Composites", "Additive manufacturing"],
   },
   {
     id: "resilience",
     label: "Infrastructure resilience",
     definition: "Critical-infrastructure resilience.",
+    weight: 9,
     subs: ["Grid and energy resilience", "Industrial control security"],
   },
   {
     id: "emergency",
     label: "Emergency response",
     definition: "Emergency response and disaster-support technology.",
+    weight: 6,
     subs: ["Incident coordination", "Search and rescue tech"],
   },
 ];
 
-const PROVINCES: { province: string; cities: string[]; weight: number }[] = [
+const PROVINCES = [
   { province: "ON", cities: ["Ottawa", "Toronto", "Waterloo", "Kanata", "Kingston"], weight: 38 },
   { province: "QC", cities: ["Montréal", "Québec City", "Sherbrooke"], weight: 20 },
   { province: "BC", cities: ["Vancouver", "Victoria", "Burnaby"], weight: 15 },
@@ -104,98 +102,136 @@ const PROVINCES: { province: string; cities: string[]; weight: number }[] = [
   { province: "NB", cities: ["Fredericton", "Moncton"], weight: 3 },
 ];
 
-function mulberry32(seed: number) {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = a;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
+const SYLLABLES_A = [
+  "Kor",
+  "Vel",
+  "Tes",
+  "Hal",
+  "Nor",
+  "Ary",
+  "Qui",
+  "Bre",
+  "Lum",
+  "Sev",
+  "Ost",
+  "Mar",
+  "Cal",
+  "Dra",
+  "Fen",
+  "Gir",
+  "Jas",
+  "Kel",
+  "Mir",
+  "Pax",
+  "Rho",
+  "Sil",
+  "Tor",
+  "Ul",
+  "Var",
+  "Wen",
+  "Yar",
+  "Zel",
+  "Bal",
+  "Cor",
+  "Ith",
+  "Ner",
+];
+const SYLLABLES_B = [
+  "ane",
+  "ix",
+  "aric",
+  "en",
+  "ova",
+  "eth",
+  "ium",
+  "ora",
+  "and",
+  "yte",
+  "ion",
+  "el",
+  "ast",
+  "ec",
+  "ilo",
+  "un",
+  "ara",
+  "ost",
+  "ure",
+  "iv",
+  "esk",
+  "olt",
+  "am",
+  "ith",
+];
+const ENDINGS = ["a", "o", "ar", "is", "en", "um", "ex", "ia"];
 
-export function generateDemoCorpus(options: DemoOptions = {}): Corpus {
-  const rand = mulberry32(options.seed ?? 20261013);
-  const pick = <T>(items: readonly T[]): T => items[Math.floor(rand() * items.length)]!;
-  const chance = (p: number) => rand() < p;
-  const int = (min: number, max: number) => min + Math.floor(rand() * (max - min + 1));
+const FIRM_SUFFIXES = ["Ventures", "Capital", "Partners", "Growth", "Innovation Partners"];
+const COMPANY_SUFFIXES = [
+  "Systems",
+  "Technologies",
+  "Networks",
+  "Robotics",
+  "Labs",
+  "Dynamics",
+  "Analytics",
+  "Materials",
+  "Aerospace",
+  "Security",
+];
+const DEPARTMENTS = [
+  "Department of Continental Security",
+  "Federal Space Office",
+  "Maritime Research Directorate",
+  "National Infrastructure Agency",
+  "Northern Operations Command",
+  "Public Safety Readiness Office",
+  "Federal Research Council",
+  "Coastal Services Agency",
+  "Digital Government Service",
+  "Emergency Preparedness Agency",
+  "Provincial Hydro Authority",
+  "Regional Transit Commission",
+];
+/** Program name and the index of its funding department. */
+const PROGRAMS = [
+  ["Industrial Research Assistance", 6],
+  ["Defence Innovation Challenge", 0],
+  ["Strategic Innovation Contributions", 2],
+  ["Space Technology Development", 1],
+  ["Regional Defence Investment", 0],
+  ["Export Development Support", 8],
+] as const;
+const STAGES = [
+  { stage: "seed", label: "Seed", amount: 2.5e6 },
+  { stage: "series_a", label: "Series A", amount: 9e6 },
+  { stage: "series_b", label: "Series B", amount: 24e6 },
+  { stage: "series_c", label: "Series C", amount: 55e6 },
+  { stage: "series_d_plus", label: "Series D", amount: 110e6 },
+] as const;
+const NEWS = ["Fictional Tech Daily", "Fictional Venture Wire"];
+
+/**
+ * The order of the random draws and of the `nextId` calls decides every id in the output: moving a
+ * draw changes the whole corpus.
+ */
+export function generateDemoCorpus(options: { seed?: number; companies?: number } = {}): Corpus {
+  const { rand, chance, pick, int } = random(options.seed ?? 20261013);
   const weighted = <T extends { weight: number }>(items: readonly T[]): T => {
     let r = rand() * items.reduce((s, i) => s + i.weight, 0);
-    for (const item of items) if ((r -= item.weight) <= 0) return item;
-    return items[items.length - 1]!;
+    return items.find((item) => (r -= item.weight) <= 0) ?? items.at(-1)!;
   };
+  const lognormal = (median: number, spread: number) =>
+    median * Math.exp((rand() * 2 - 1) * spread);
+  const yearMonth = (from: number, to: number) => `${int(from, to)}-0${int(1, 9)}`;
 
   const usedNames = new Set<string>();
-  // Large pools so fictional names read as distinct at a glance (≈900 stems × endings).
-  const syllA = [
-    "Kor",
-    "Vel",
-    "Tes",
-    "Hal",
-    "Nor",
-    "Ary",
-    "Qui",
-    "Bre",
-    "Lum",
-    "Sev",
-    "Ost",
-    "Mar",
-    "Cal",
-    "Dra",
-    "Fen",
-    "Gir",
-    "Jas",
-    "Kel",
-    "Mir",
-    "Pax",
-    "Rho",
-    "Sil",
-    "Tor",
-    "Ul",
-    "Var",
-    "Wen",
-    "Yar",
-    "Zel",
-    "Bal",
-    "Cor",
-    "Ith",
-    "Ner",
-  ];
-  const syllB = [
-    "ane",
-    "ix",
-    "aric",
-    "en",
-    "ova",
-    "eth",
-    "ium",
-    "ora",
-    "and",
-    "yte",
-    "ion",
-    "el",
-    "ast",
-    "ec",
-    "ilo",
-    "un",
-    "ara",
-    "ost",
-    "ure",
-    "iv",
-    "esk",
-    "olt",
-    "am",
-    "ith",
-  ];
-  const endings = ["a", "o", "ar", "is", "en", "um", "ex", "ia"];
   const coined = () => {
     // The two-syllable pool holds about 8,000 names. Large synthetic corpora (10,000+ companies)
     // exhaust it, so after repeated collisions a third syllable is added; small corpora never get
     // there, which keeps the demo output unchanged.
     for (let attempt = 0; ; attempt++) {
-      const extra = attempt > 200 ? pick(syllB).toLowerCase() : "";
-      const word = pick(syllA) + pick(syllB) + extra + (chance(0.35) ? pick(endings) : "");
+      const extra = attempt > 200 ? pick(SYLLABLES_B) : "";
+      const word =
+        pick(SYLLABLES_A) + pick(SYLLABLES_B) + extra + (chance(0.35) ? pick(ENDINGS) : "");
       if (!usedNames.has(word)) {
         usedNames.add(word);
         return word;
@@ -203,104 +239,39 @@ export function generateDemoCorpus(options: DemoOptions = {}): Corpus {
     }
   };
 
-  let counter = 0;
-  const nextId = (prefix: string) => `${prefix}_demo_${(++counter).toString(36).padStart(5, "0")}`;
-  const today = "2026-10-13";
-
-  const taxonomy: TaxonomyNode[] = DEMO_TAXONOMY.flatMap((sector) => [
-    { id: `tax:${sector.id}`, parentId: null, label: sector.label, definition: sector.definition },
-    ...sector.subs.map((sub, i) => ({
-      id: `tax:${sector.id}.${i + 1}`,
-      parentId: `tax:${sector.id}`,
-      label: sub,
-      definition: `${sub} (${sector.label.toLowerCase()}).`,
-    })),
-  ]);
-
-  const sources: Source[] = [];
-  const organizations: Organization[] = [];
-  const assertions: Assertion[] = [];
-  const rounds: FinancingRound[] = [];
-  const agreements: Agreement[] = [];
-  const acquisitions: Acquisition[] = [];
-  const programs: Program[] = [];
-  const research: ResearchAttempt[] = [];
-
-  const newSource = (
-    kind: Source["kind"],
-    tier: Source["tier"],
-    publisher: string,
-    title: string,
-    publishedOn: string | null,
-    originGroup?: string,
-    sourceBasis: Source["sourceBasis"] = "named",
-  ) => {
-    const id = nextId("src");
-    sources.push({
-      id,
-      kind,
-      tier,
-      publisher,
-      title,
-      url: `https://example.invalid/demo/${id}`,
-      publishedOn,
-      retrievedAt: "2026-10-13T00:00:00Z",
-      originGroup: originGroup ?? `og:${id}`,
-      textSha256: null,
-      sourceBasis,
-    });
-    return id;
+  const corpus: Corpus = {
+    schemaVersion: "0.3",
+    isDemo: true,
+    taxonomy: TAXONOMY.flatMap(({ id, label, definition, subs }) => [
+      { id: `tax:${id}`, parentId: null, label, definition },
+      ...subs.map((sub, i) => ({
+        id: `tax:${id}.${i + 1}`,
+        parentId: `tax:${id}`,
+        label: sub,
+        definition: `${sub} (${label.toLowerCase()}).`,
+      })),
+    ]),
+    sources: [],
+    organizations: [],
+    assertions: [],
+    rounds: [],
+    agreements: [],
+    acquisitions: [],
+    programs: [],
+    research: [],
   };
 
-  const evidence = (sourceId: string, locator = "fictional record"): Evidence => ({
-    sourceId,
-    locator,
-    locatorQuality: "body",
-  });
+  const { nextId, provenance, addSource, addAssertion, addAgreement } = recorder(corpus, "demo", 5);
 
-  /** Verified provenance; the fixture review hash is stamped by `sealDemoCorpus` at the end. */
-  const verified = (
-    ev: Evidence[],
-    epistemic: Provenance["epistemic"] = "sourced_fact",
-  ): Provenance => ({
-    epistemic,
-    verification: "verified",
-    evidence: ev,
-    review: null,
-    createdBy: "demo-generator",
+  const evidence = (sourceId: string, locator = "fictional record"): Evidence[] => [
+    { sourceId, locator, locatorQuality: "body" },
+  ];
+  const place = (country: string, province: string | null = null, city: string | null = null) => ({
+    city,
+    region: null,
+    province,
+    country,
   });
-  const proposed = (ev: Evidence[]): Provenance => ({
-    epistemic: "sourced_fact",
-    verification: "proposed",
-    evidence: ev,
-    review: null,
-    createdBy: "demo-generator",
-  });
-
-  const addAssertion = (
-    subjectId: string,
-    predicate: Assertion["predicate"],
-    value: unknown,
-    ev: Evidence[],
-    extra: Partial<Assertion> = {},
-    epistemic: Provenance["epistemic"] = "sourced_fact",
-  ) => {
-    const id = nextId("asr");
-    assertions.push({
-      id,
-      subjectId,
-      predicate,
-      value,
-      primary: false,
-      validFrom: null,
-      validTo: null,
-      asOf: null,
-      supersedes: null,
-      ...verified(ev, epistemic),
-      ...extra,
-    });
-    return id;
-  };
 
   const money = (amount: number | null, currency = "CAD", asStated?: string): Money =>
     amount === null
@@ -313,276 +284,155 @@ export function generateDemoCorpus(options: DemoOptions = {}): Corpus {
         };
 
   const org = (kind: Organization["kind"], name: string): Organization => {
-    const o: Organization = {
-      id: nextId("org"),
-      kind,
-      slug: name
-        .toLowerCase()
-        .normalize("NFD")
-        .replace(/[̀-ͯ]/g, "")
-        .replace(/[^a-z0-9]+/g, "-")
-        .replace(/(^-|-$)/g, ""),
-      name,
-      mergedInto: null,
-      isDemo: true,
-    };
-    organizations.push(o);
+    const slug = fold(name).replaceAll(" ", "-");
+    const o: Organization = { id: nextId("org"), kind, slug, name, mergedInto: null, isDemo: true };
+    corpus.organizations.push(o);
     return o;
   };
 
   // ---- Institutions ---------------------------------------------------------------------------
-  const registry = newSource(
-    "registry",
-    "T1",
-    "Fictional Corporate Registry",
-    "Registry extract",
-    null,
-  );
-  const govDataset = newSource(
+  const registry = addSource("registry", "Fictional Corporate Registry", "Registry extract", null);
+  const govDataset = addSource(
     "gov_dataset",
-    "T1",
     "Fictional Proactive Disclosure Dataset",
     "Contracts and contributions",
     null,
   );
 
-  const firmSuffix = ["Ventures", "Capital", "Partners", "Growth", "Innovation Partners"];
-  const firms = Array.from({ length: 34 }, () => {
-    const firm = org("investor_firm", `${coined()} ${pick(firmSuffix)}`);
-    addAssertion(
-      firm.id,
-      "hq_location",
-      { city: null, region: null, province: pick(PROVINCES).province, country: "CA" },
-      [evidence(registry)],
-    );
-    const funds = chance(0.35)
-      ? Array.from({ length: int(1, 2) }, (_, i) => {
-          const fund = org("fund", `${firm.name} Fund ${["I", "II", "III"][i]}`);
-          addAssertion(fund.id, "managed_by", firm.id, [evidence(registry)]);
-          return fund;
-        })
-      : [];
-    return { firm, funds, focus: pick(DEMO_TAXONOMY).id, foreign: false };
-  });
+  /** `focus` is the preferred sector; empty = any. */
+  const investors: { firm: Organization; funds: Organization[]; focus: string }[] = [];
+  for (let i = 0; i < 34; i++) {
+    const firm = org("investor_firm", `${coined()} ${pick(FIRM_SUFFIXES)}`);
+    addAssertion(firm.id, "hq_location", place("CA", pick(PROVINCES).province), evidence(registry));
+    const funds = ["I", "II"].slice(0, chance(0.35) ? int(1, 2) : 0).map((numeral) => {
+      const fund = org("fund", `${firm.name} Fund ${numeral}`);
+      addAssertion(fund.id, "managed_by", firm.id, evidence(registry));
+      return fund;
+    });
+    investors.push({ firm, funds, focus: pick(TAXONOMY).id });
+  }
   // Foreign investors appear as contextual entities (P-17) when they invest in Canadian companies.
   for (let i = 0; i < 6; i++) {
     const firm = org("investor_firm", `${coined()} ${pick(["Capital", "Ventures"])} (US)`);
-    addAssertion(
-      firm.id,
-      "hq_location",
-      { city: null, region: null, province: null, country: "US" },
-      [evidence(registry)],
-    );
-    firms.push({ firm, funds: [], focus: pick(DEMO_TAXONOMY).id, foreign: true });
+    addAssertion(firm.id, "hq_location", place("US"), evidence(registry));
+    investors.push({ firm, funds: [], focus: pick(TAXONOMY).id });
   }
-  const govInvestors = [
+  const publicBody = (name: string) => org("government_body", `${name} (fictional)`);
+  for (const name of [
     "Northern Development Bank",
     "Provincial Investment Corporation",
     "Crown Innovation Fund",
-  ].map((n) => ({
-    firm: org("government_body", `${n} (fictional)`),
-    funds: [] as Organization[],
-    focus: "",
-    foreign: false,
-  }));
-  const corporateInvestors = Array.from({ length: 4 }, () => ({
-    firm: org("corporate", `${coined()} Industries`),
-    funds: [] as Organization[],
-    focus: pick(DEMO_TAXONOMY).id,
-    foreign: chance(0.5),
-  }));
-  const investors = [...firms, ...govInvestors, ...corporateInvestors];
+  ])
+    investors.push({ firm: publicBody(name), funds: [], focus: "" });
+  for (let i = 0; i < 4; i++) {
+    const firm = org("corporate", `${coined()} Industries`);
+    investors.push({ firm, funds: [], focus: pick(TAXONOMY).id });
+    rand(); // An attribute that no longer exists used this draw; dropping it would change every id.
+  }
 
-  const deptNames = [
-    "Department of Continental Security",
-    "Federal Space Office",
-    "Maritime Research Directorate",
-    "National Infrastructure Agency",
-    "Northern Operations Command",
-    "Public Safety Readiness Office",
-    "Federal Research Council",
-    "Coastal Services Agency",
-    "Digital Government Service",
-    "Emergency Preparedness Agency",
-    "Provincial Hydro Authority",
-    "Regional Transit Commission",
-  ];
-  const counterparties = deptNames.map((n) => org("government_body", `${n} (fictional)`));
+  const departments = DEPARTMENTS.map(publicBody);
   const institutes = [
     "Northern Polytechnic",
     "Atlantic Ocean Institute",
     "Prairie Robotics Lab",
-  ].map((n) => org("research_institution", `${n} (fictional)`));
-  const programDefs = [
-    ["Industrial Research Assistance (fictional)", 6],
-    ["Defence Innovation Challenge (fictional)", 0],
-    ["Strategic Innovation Contributions (fictional)", 2],
-    ["Space Technology Development (fictional)", 1],
-    ["Regional Defence Investment (fictional)", 0],
-    ["Export Development Support (fictional)", 8],
-  ] as const;
-  for (const [name, funderIndex] of programDefs) {
-    programs.push({ id: nextId("prg"), funderId: counterparties[funderIndex]!.id, name });
-  }
-
-  const acquirers = Array.from({ length: 6 }, (_, i) => {
+  ].map((name) => org("research_institution", `${name} (fictional)`));
+  const programs = PROGRAMS.map(([name, index]) => {
+    const funder = departments[index]!;
+    const program = { id: nextId("prg"), funderId: funder.id, name: `${name} (fictional)` };
+    corpus.programs.push(program);
+    return { program, funder };
+  });
+  const acquirers = ["US", "US", "US", "US", "GB", "GB"].map((country) => {
     const a = org("corporate", `${coined()} ${pick(["Group", "Holdings", "Systems Corp."])}`);
-    addAssertion(
-      a.id,
-      "hq_location",
-      { city: null, region: null, province: null, country: i < 4 ? "US" : "GB" },
-      [evidence(registry)],
-    );
+    addAssertion(a.id, "hq_location", place(country), evidence(registry));
     return a;
   });
 
   // ---- Companies ------------------------------------------------------------------------------
-  const companyCount = options.companies ?? 380;
-  const companies: { org: Organization; sector: string; sub: string; profile: number }[] = [];
-  const companySuffix = [
-    "Systems",
-    "Technologies",
-    "Networks",
-    "Robotics",
-    "Labs",
-    "Dynamics",
-    "Analytics",
-    "Materials",
-    "Aerospace",
-    "Security",
-  ];
-
-  for (let i = 0; i < companyCount; i++) {
-    const sector = weighted(
-      DEMO_TAXONOMY.map((s, idx) => ({ ...s, weight: [16, 12, 14, 8, 9, 10, 8, 9, 6][idx]! })),
-    );
+  const companies = Array.from({ length: options.companies ?? 380 }, () => {
+    const sector = weighted(TAXONOMY);
     const subIndex = int(1, sector.subs.length);
-    const company = org("company", `${coined()} ${pick(companySuffix)}`);
+    const company = org("company", `${coined()} ${pick(COMPANY_SUFFIXES)}`);
     const profile = rand(); // 0 = early, 1 = mature
-    companies.push({
-      org: company,
-      sector: sector.id,
-      sub: `tax:${sector.id}.${subIndex}`,
-      profile,
-    });
+    const about = (...args: [Assertion["predicate"], unknown, Evidence[], Partial<Assertion>?]) =>
+      addAssertion(company.id, ...args);
+    const interpreted = { epistemic: "analyst_interpretation" } as const;
 
-    const press = newSource(
+    const press = addSource(
       "company_release",
-      "T2",
       company.name,
       `${company.name} newsroom`,
       `${int(2016, 2026)}`,
     );
-    if (chance(0.05)) {
-      // Renamed legal entity: the earlier approved name is kept as history (supersession).
-      const old = addAssertion(
-        company.id,
-        "legal_name",
-        `${company.name} Technologies Ltd.`,
-        [evidence(registry)],
-        { verification: "superseded", asOf: "2019-06" },
-      );
-      addAssertion(company.id, "legal_name", `${company.name} Inc.`, [evidence(registry)], {
-        supersedes: old,
-        validFrom: "2022-04",
-      });
-    } else addAssertion(company.id, "legal_name", `${company.name} Inc.`, [evidence(registry)]);
+    // Renamed legal entity: the earlier approved name is kept as history (supersession).
+    const renamed = chance(0.05)
+      ? {
+          supersedes: about("legal_name", `${company.name} Technologies Ltd.`, evidence(registry), {
+            verification: "superseded",
+            asOf: "2019-06",
+          }),
+          validFrom: "2022-04",
+        }
+      : {};
+    about("legal_name", `${company.name} Inc.`, evidence(registry), renamed);
 
-    const place = weighted(PROVINCES);
-    const city = pick(place.cities);
+    const { province, cities } = weighted(PROVINCES);
+    const city = pick(cities);
     const hqRoll = rand();
     if (hqRoll < 0.82) {
-      addAssertion(
-        company.id,
-        "hq_location",
-        { city, region: null, province: place.province, country: "CA" },
-        [evidence(press, "about page")],
-        { primary: true },
-      );
+      about("hq_location", place("CA", province, city), evidence(press, "about page"), {
+        primary: true,
+      });
     } else if (hqRoll < 0.88) {
       // Disputed city inside one metro (F-11): two verified values.
-      addAssertion(
-        company.id,
+      about("hq_location", place("CA", province, city), evidence(press, "headline"));
+      const deck = addSource("company_release", company.name, "Investor deck", "2025");
+      about(
         "hq_location",
-        { city, region: null, province: place.province, country: "CA" },
-        [evidence(press, "headline")],
-      );
-      const otherCity = place.cities.find((x) => x !== city) ?? `${city} (east)`;
-      addAssertion(
-        company.id,
-        "hq_location",
-        { city: otherCity, region: null, province: place.province, country: "CA" },
-        [
-          evidence(
-            newSource("company_release", "T2", company.name, "Investor deck", "2025"),
-            "fictional investor deck, company slide",
-          ),
-        ],
+        place("CA", province, cities.find((x) => x !== city) ?? `${city} (east)`),
+        evidence(deck, "fictional investor deck, company slide"),
       );
     } else if (hqRoll < 0.94) {
       // Province known from a registry, city not evidenced.
-      addAssertion(
-        company.id,
-        "hq_location",
-        { city: null, region: null, province: place.province, country: "CA" },
-        [evidence(registry)],
-      );
+      about("hq_location", place("CA", province), evidence(registry));
     } // else: HQ not researched
 
-    if (chance(0.85)) addAssertion(company.id, "founded_year", int(2006, 2023), [evidence(press)]);
-    addAssertion(
-      company.id,
+    if (chance(0.85)) about("founded_year", int(2006, 2023), evidence(press));
+    about(
       "description",
-      `Fictional ${DEMO_TAXONOMY.find((s) => s.id === sector.id)!.subs[subIndex - 1]!.toLowerCase()} company created for demonstration; no real-world counterpart.`,
-      [evidence(press)],
-      {},
-      "analyst_interpretation",
+      `Fictional ${sector.subs[subIndex - 1]!.toLowerCase()} company created for demonstration; no real-world counterpart.`,
+      evidence(press),
+      interpreted,
     );
-    addAssertion(
-      company.id,
-      "classified_as",
-      `tax:${sector.id}.${subIndex}`,
-      [evidence(press)],
-      { primary: true },
-      "analyst_interpretation",
-    );
-    if (chance(0.18)) {
-      const other = pick(DEMO_TAXONOMY);
-      addAssertion(
-        company.id,
-        "classified_as",
-        `tax:${other.id}.1`,
-        [evidence(press)],
-        {},
-        "analyst_interpretation",
-      );
-    }
-    addAssertion(
-      company.id,
+    about("classified_as", `tax:${sector.id}.${subIndex}`, evidence(press), {
+      primary: true,
+      ...interpreted,
+    });
+    if (chance(0.18))
+      about("classified_as", `tax:${pick(TAXONOMY).id}.1`, evidence(press), interpreted);
+    about(
       "eligibility",
       {
         decision: "included",
         rationale:
           "Fictional documented relationship with a security or defence-adjacent institution.",
       },
-      [evidence(press)],
-      {},
-      "analyst_interpretation",
+      evidence(press),
+      interpreted,
     );
-    if (profile > 0.9 && chance(0.6)) {
-      addAssertion(
-        company.id,
+    if (profile > 0.9 && chance(0.6))
+      about(
         "public_listing",
         { exchange: pick(["TSX", "TSXV"]), ticker: company.name.slice(0, 3).toUpperCase() + "D" },
-        [evidence(registry)],
+        evidence(registry),
       );
-    }
 
-    const topics = ["identity", "financing", "agreements", "eligibility"] as const;
-    for (const topic of topics) {
+    /** Which topics the fixture researched; the others stay "not researched". */
+    const researched: Partial<Record<ResearchAttempt["topic"], ResearchAttempt>> = {};
+    for (const topic of ["identity", "financing", "agreements", "eligibility"] as const) {
       if (topic === "financing" && chance(0.12)) continue; // not researched
       if (topic === "agreements" && chance(0.08)) continue;
-      research.push({
+      researched[topic] = {
         id: nextId("res"),
         subjectId: company.id,
         topic,
@@ -591,174 +441,119 @@ export function generateDemoCorpus(options: DemoOptions = {}): Corpus {
         by: "demo-fixture",
         at: chance(0.1) ? "2025-02" : "2026-09",
         nextReview: chance(0.1) ? "2026-03" : "2027-03",
-      });
+      };
+      corpus.research.push(researched[topic]);
     }
-  }
+    return { org: company, sectorId: sector.id, profile, researched };
+  });
 
   // ---- Financing rounds -----------------------------------------------------------------------
-  const stages = ["seed", "series_a", "series_b", "series_c", "series_d_plus"] as const;
-  const stageLabel: Record<string, string> = {
-    seed: "Seed",
-    series_a: "Series A",
-    series_b: "Series B",
-    series_c: "Series C",
-    series_d_plus: "Series D",
-  };
-  const baseAmount: Record<string, number> = {
-    seed: 2.5e6,
-    series_a: 9e6,
-    series_b: 24e6,
-    series_c: 55e6,
-    series_d_plus: 110e6,
-  };
-
   for (const c of companies) {
-    const financingResearched = research.some(
-      (r) => r.subjectId === c.org.id && r.topic === "financing",
-    );
-    if (!financingResearched) continue;
-    const roundCount = c.profile < 0.12 ? 0 : Math.min(5, 1 + Math.floor(c.profile * 4.2));
-    if (roundCount === 0) {
-      const att = research.find((r) => r.subjectId === c.org.id && r.topic === "financing")!;
-      att.outcome = "none_found";
+    if (!c.researched.financing) continue;
+    if (c.profile < 0.12) {
+      c.researched.financing.outcome = "none_found";
       continue;
     }
-    const sectorInvestors = investors.filter((inv) => inv.focus === c.sector || inv.focus === "");
+    const leads = investors.filter((inv) => inv.focus === c.sectorId || inv.focus === "");
     let year = int(2015, 2020);
-    for (let r = 0; r < roundCount; r++) {
-      const stage = stages[r]!;
+    for (const { stage, label, amount } of STAGES.slice(0, 1 + Math.floor(c.profile * 4.2))) {
       year = Math.min(2026, year + int(1, 2));
-      const usd = chance(0.2);
-      const currency = usd ? "USD" : "CAD";
-      const total = baseAmount[stage]! * (0.5 + rand());
+      const currency = chance(0.2) ? "USD" : "CAD";
+      const total = amount * (0.5 + rand());
       const undisclosed = chance(0.22);
-      const og = `og:${c.org.id}:${stage}`;
-      const release = newSource(
+      const og = { originGroup: `og:${c.org.id}:${stage}` };
+      const release = addSource(
         "company_release",
-        "T2",
         c.org.name,
-        `${stageLabel[stage]} announcement`,
+        `${label} announcement`,
         `${year}-0${int(1, 9)}`,
         og,
       );
-      const press = newSource(
-        "news",
-        "T3",
-        pick(["Fictional Tech Daily", "Fictional Venture Wire"]),
-        `${c.org.name} raises ${stageLabel[stage]}`,
-        `${year}`,
-        og,
-      );
+      const press = addSource("news", pick(NEWS), `${c.org.name} raises ${label}`, `${year}`, og);
       // A few rounds are known only from independent reporting (drawn dashed; DESIGN encodings).
       const pressOnly = chance(0.06);
       const primary = pressOnly ? press : release;
 
       const disclosures: Disclosure[] = [];
-      const pattern = rand();
-      const disc = (
+      const disclose = (
         date: string,
         kind: Disclosure["kind"],
-        amount: Money,
-        basis: Disclosure["amountBasis"],
-        src: string,
-      ): Disclosure => ({
-        id: nextId("dis"),
-        date,
-        kind,
-        amount,
-        amountBasis: basis,
-        amountNature: "unspecified",
-        ...verified([evidence(src)]),
-      });
+        value: number | null,
+        amountBasis: Disclosure["amountBasis"],
+        source: string,
+      ) =>
+        disclosures.push({
+          id: nextId("dis"),
+          date,
+          kind,
+          amount: money(value, currency),
+          amountBasis,
+          amountNature: "unspecified",
+          ...provenance(evidence(source)),
+        });
+      const pattern = rand();
       if (undisclosed) {
-        disclosures.push(disc(`${year}-03`, "single", money(null, currency), "unknown", primary));
+        disclose(`${year}-03`, "single", null, "unknown", primary);
       } else if (pattern < 0.12) {
         // Tranched: first close then cumulative final (must NOT be summed).
-        const first = total * 0.65;
-        disclosures.push(
-          disc(`${year}-02`, "first_close", money(first, currency), "incremental", press),
-        );
-        disclosures.push(
-          disc(`${year}-11`, "final", money(total, currency), "cumulative_round_total", primary),
-        );
+        disclose(`${year}-02`, "first_close", total * 0.65, "incremental", press);
+        disclose(`${year}-11`, "final", total, "cumulative_round_total", primary);
       } else if (pattern < 0.17) {
         // Two incremental tranches, no cumulative statement: sum is valid.
-        const a = total * 0.6;
-        disclosures.push(
-          disc(`${year}-02`, "first_close", money(a, currency), "incremental", primary),
-        );
-        disclosures.push(
-          disc(`${year}-09`, "extension", money(total - a, currency), "incremental", press),
-        );
+        disclose(`${year}-02`, "first_close", total * 0.6, "incremental", primary);
+        disclose(`${year}-09`, "extension", total - total * 0.6, "incremental", press);
       } else if (pattern < 0.2) {
         // Extension with unknown basis: must resolve to "unclear".
-        disclosures.push(disc(`${year}-04`, "unknown", money(total, currency), "unknown", press));
-        disclosures.push(
-          disc(`${year + 1}-01`, "extension", money(total * 0.15, currency), "incremental", press),
-        );
+        disclose(`${year}-04`, "unknown", total, "unknown", press);
+        disclose(`${year + 1}-01`, "extension", total * 0.15, "incremental", press);
       } else {
-        disclosures.push(
-          disc(`${year}-05`, "single", money(total, currency), "cumulative_round_total", primary),
-        );
+        disclose(`${year}-05`, "single", total, "cumulative_round_total", primary);
       }
 
       const participations: Participation[] = [];
-      const leadPool = sectorInvestors.length ? sectorInvestors : investors;
-      const used = new Set<string>();
-      const nParticipants = int(1, 4);
-      for (let p = 0; p < nParticipants; p++) {
-        const inv = p === 0 ? pick(leadPool) : pick(investors);
-        if (used.has(inv.firm.id)) continue;
-        used.add(inv.firm.id);
-        const viaFund = inv.funds.length > 0 && chance(0.7) ? pick(inv.funds) : null;
+      const participants = int(1, 4);
+      for (let p = 0; p < participants; p++) {
+        const { firm, funds } = pick(p === 0 ? leads : investors);
+        if (participations.some((x) => x.investorId === firm.id)) continue;
+        const fund = funds.length > 0 && chance(0.7) ? pick(funds) : null;
+        const leadRole = p === 0 && (chance(0.8) ? "lead" : "unknown");
         participations.push({
-          reportedName: viaFund ? viaFund.name : inv.firm.name,
-          investorId: inv.firm.id,
-          vehicleId: viaFund?.id ?? null,
-          role: p === 0 ? (chance(0.8) ? "lead" : "unknown") : "participant",
+          reportedName: (fund ?? firm).name,
+          investorId: firm.id,
+          vehicleId: fund?.id ?? null,
+          role: leadRole || "participant",
           disclosureIds: [],
-          ...verified([evidence(primary)]),
+          ...provenance(evidence(primary)),
         });
       }
       const unconfirmed = chance(0.07);
-      rounds.push({
+      const support = evidence(press);
+      if (!unconfirmed && !pressOnly) support.unshift(...evidence(release));
+      corpus.rounds.push({
         id: nextId("fin"),
         companyId: c.org.id,
         eventState: chance(0.85) ? "closed" : "announced",
-        roundLabelAsStated: stageLabel[stage]!,
+        roundLabelAsStated: label,
         stage,
         instrument: "equity",
         proceeds: "primary",
         participantsCompleteness: chance(0.3) ? "partial_named" : "complete",
         disclosures,
         participations,
-        ...(unconfirmed
-          ? proposed([evidence(press)])
-          : verified(pressOnly ? [evidence(press)] : [evidence(release), evidence(press)])),
+        ...provenance(support, unconfirmed ? "proposed" : "verified"),
       });
     }
   }
 
   // ---- Agreements -----------------------------------------------------------------------------
-  const lognormal = (median: number, spread: number) =>
-    median * Math.exp((rand() * 2 - 1) * spread);
-  const procurementRow = (original: number, amendments: number[]) => {
-    const rows: DisclosureRow[] = [
-      {
-        reportingPeriod: "2024-2025-Q1",
-        instrument: "original" as const,
-        originalValue: original.toFixed(2),
-        amendmentValue: null,
-        totalValue: original.toFixed(2),
-        endOnAsStated: "2027-03-31",
-      },
-    ];
+  const procurementRows = (original: number, amendments: number[] = []) => {
+    const rows = [originalRow("2024-2025-Q1", original.toFixed(2))];
     let total = original;
     amendments.forEach((delta, i) => {
       total += delta;
       rows.push({
         reportingPeriod: `2025-2026-Q${i + 1}`,
-        instrument: "amendment" as const,
+        instrument: "amendment",
         originalValue: original.toFixed(2),
         amendmentValue: delta.toFixed(2),
         totalValue: total.toFixed(2),
@@ -767,24 +562,26 @@ export function generateDemoCorpus(options: DemoOptions = {}): Corpus {
     });
     return rows;
   };
+  const reference = (system: string, prefix: string, id: string) => [
+    { system, value: `${prefix}-${id.slice(-5).toUpperCase()}` },
+  ];
 
   for (const c of companies) {
-    if (!research.some((r) => r.subjectId === c.org.id && r.topic === "agreements")) continue;
-    const nProcurement = chance(0.55) ? int(1, 4) : 0;
-    for (let k = 0; k < nProcurement; k++) {
-      const buyer = pick(counterparties);
-      const small = chance(0.4);
-      const original = small ? lognormal(40e3, 0.8) : lognormal(900e3, 1.6);
+    if (!c.researched.agreements) continue;
+    const contracts = chance(0.55) ? int(1, 4) : 0;
+    for (let k = 0; k < contracts; k++) {
+      const buyer = pick(departments);
+      const original = chance(0.4) ? lognormal(40e3, 0.8) : lognormal(900e3, 1.6);
       const amendments = chance(0.3)
         ? Array.from({ length: int(1, 2) }, () =>
             chance(0.2) ? -original * 0.25 : original * (0.2 + rand() * 0.6),
           )
         : [];
       const id = nextId("agr");
-      const rows = procurementRow(original, amendments);
-      agreements.push({
+      addAgreement({
         id,
         family: "procurement",
+        disclosureRows: procurementRows(original, amendments),
         type: chance(0.15) ? "call_up" : "contract_award",
         title: pick([
           "Engineering services",
@@ -794,54 +591,25 @@ export function generateDemoCorpus(options: DemoOptions = {}): Corpus {
           "Sensor equipment",
           "Data services",
         ]),
-        programId: null,
-        groupId: null,
-        externalIds: [
-          { system: "demo-procurement-id", value: `DEMO-${id.slice(-5).toUpperCase()}` },
-        ],
-        parties: [
-          {
-            orgId: buyer.id,
-            role: "buyer",
-            evidenceStrength: "party_of_record",
-            reportedName: buyer.name,
-          },
-          {
-            orgId: c.org.id,
-            role: "prime",
-            evidenceStrength: "party_of_record",
-            reportedName: `${c.org.name.toUpperCase()} INC.`,
-          },
-        ],
-        currency: "CAD",
-        disclosureRows: rows,
-        valueStatements: [],
-        allocations: [],
-        repayability: null,
-        announcedOn: `${int(2019, 2026)}-0${int(1, 9)}`,
-        startOn: null,
-        statusAsOf: { state: "unknown", asOf: today },
-        ...verified([evidence(govDataset, `row ${id}`)]),
+        externalIds: reference("demo-procurement-id", "DEMO", id),
+        parties: [party(buyer, "buyer"), party(c.org, "prime", `${c.org.name.toUpperCase()} INC.`)],
+        announcedOn: yearMonth(2019, 2026),
+        evidence: evidence(govDataset, `row ${id}`),
       });
     }
-    const nGrants = chance(0.45) ? int(1, 2) : 0;
-    for (let k = 0; k < nGrants; k++) {
-      const program = pick(programs);
-      const funder = organizations.find((o) => o.id === program.funderId)!;
+    const grants = chance(0.45) ? int(1, 2) : 0;
+    for (let k = 0; k < grants; k++) {
+      const { program, funder } = pick(programs);
       const value = lognormal(350e3, 1.3);
-      const year = int(2019, 2026);
+      const year = `${int(2019, 2026)}`;
       // A few grants are known only from news coverage, not the disclosure dataset.
-      const grantSource = chance(0.06)
-        ? newSource(
-            "news",
-            "T3",
-            pick(["Fictional Tech Daily", "Fictional Venture Wire"]),
-            `${c.org.name} receives ${program.name} funding`,
-            `${year}`,
-          )
-        : govDataset;
+      const support = evidence(
+        chance(0.06)
+          ? addSource("news", pick(NEWS), `${c.org.name} receives ${program.name} funding`, year)
+          : govDataset,
+      );
       const id = nextId("agr");
-      agreements.push({
+      addAgreement({
         id,
         family: "grant_contribution",
         type: chance(0.7) ? "contribution" : "grant",
@@ -852,202 +620,96 @@ export function generateDemoCorpus(options: DemoOptions = {}): Corpus {
           "Export readiness",
         ]),
         programId: program.id,
-        groupId: null,
-        externalIds: [{ system: "demo-gc-agreement", value: `GC-${id.slice(-5).toUpperCase()}` }],
-        parties: [
-          {
-            orgId: funder.id,
-            role: "funder",
-            evidenceStrength: "party_of_record",
-            reportedName: funder.name,
-          },
-          {
-            orgId: c.org.id,
-            role: "recipient",
-            evidenceStrength: "party_of_record",
-            reportedName: c.org.name,
-          },
-        ],
-        currency: "CAD",
-        disclosureRows: [],
-        valueStatements: [
-          {
-            money: money(value),
-            basis: { options: "unknown", taxes: "unknown", stage: "awarded" },
-            evidence: [evidence(grantSource)],
-          },
-        ],
-        allocations: [],
-        repayability: pick(["non_repayable", "conditionally_repayable", "unknown"] as const),
-        announcedOn: `${year}`,
-        startOn: null,
-        statusAsOf: { state: "unknown", asOf: today },
-        ...verified([evidence(grantSource)]),
+        externalIds: reference("demo-gc-agreement", "GC", id),
+        parties: [party(funder, "funder"), party(c.org, "recipient")],
+        valueStatements: [statement(money(value), "awarded", support)],
+        repayability: pick(["non_repayable", "conditionally_repayable", "unknown"]),
+        announcedOn: year,
+        evidence: support,
       });
     }
     if (chance(0.06)) {
       const partner = pick(institutes);
       const id = nextId("agr");
-      const partnershipEvidence = [
-        evidence(
-          newSource("company_release", "T2", c.org.name, "Partnership announcement", "2025"),
-          "fictional announcement, first paragraph",
-        ),
-      ];
-      agreements.push({
+      const release = addSource("company_release", c.org.name, "Partnership announcement", "2025");
+      const support = evidence(release, "fictional announcement, first paragraph");
+      addAgreement({
         id,
         family: "partnership",
         type: chance(0.5) ? "mou" : "partnership",
         title: "Research partnership",
-        programId: null,
-        groupId: null,
-        externalIds: [],
-        parties: [
-          {
-            orgId: partner.id,
-            role: "partner",
-            evidenceStrength: "party_of_record",
-            reportedName: partner.name,
-          },
-          {
-            orgId: c.org.id,
-            role: "partner",
-            evidenceStrength: "party_of_record",
-            reportedName: c.org.name,
-          },
-        ],
-        currency: "CAD",
-        disclosureRows: [],
+        parties: [party(partner, "partner"), party(c.org, "partner")],
         valueStatements: [
-          {
-            money: {
-              amount: null,
-              currency: "CAD",
-              disclosure: "not_applicable",
-              asStated: "no value (MOU)",
-            },
-            basis: { options: "unknown", taxes: "unknown", stage: "announced" },
-            evidence: partnershipEvidence,
-          },
+          statement(
+            { ...money(null, "CAD", "no value (MOU)"), disclosure: "not_applicable" },
+            "announced",
+            support,
+          ),
         ],
-        allocations: [],
-        repayability: null,
         announcedOn: `${int(2021, 2026)}`,
-        startOn: null,
-        statusAsOf: { state: "unknown", asOf: today },
-        ...verified(partnershipEvidence),
+        evidence: support,
       });
     }
   }
   // Consortium agreements: one award, several recipients; allocations only sometimes disclosed.
   for (let k = 0; k < 10; k++) {
-    const members = Array.from({ length: int(2, 3) }, () => pick(companies).org).filter(
-      (m, i, arr) => arr.indexOf(m) === i,
-    );
-    const buyer = pick(counterparties);
+    const members = [...new Set(Array.from({ length: int(2, 3) }, () => pick(companies).org))];
+    const buyer = pick(departments);
     const total = lognormal(6e6, 0.6);
     const withAllocations = chance(0.4);
     const id = nextId("agr");
-    const ev = [evidence(govDataset, `row ${id}`)];
-    agreements.push({
+    const support = evidence(govDataset, `row ${id}`);
+    addAgreement({
       id,
       family: "procurement",
       type: "contract_award",
       title: "Consortium programme award",
-      programId: null,
-      groupId: null,
-      externalIds: [{ system: "demo-procurement-id", value: `DEMO-${id.slice(-5).toUpperCase()}` }],
+      externalIds: reference("demo-procurement-id", "DEMO", id),
       parties: [
-        {
-          orgId: buyer.id,
-          role: "buyer",
-          evidenceStrength: "party_of_record",
-          reportedName: buyer.name,
-        },
-        ...members.map((m, i) => ({
-          orgId: m.id,
-          role: (i === 0 ? "prime" : "member") as "prime" | "member",
-          evidenceStrength: "party_of_record" as const,
-          reportedName: m.name,
-        })),
+        party(buyer, "buyer"),
+        ...members.map((m, i) => party(m, i === 0 ? "prime" : "member")),
       ],
-      currency: "CAD",
-      disclosureRows: procurementRow(total, []),
+      disclosureRows: procurementRows(total),
       valueStatements: [
-        {
-          money: money(total * 1.3, "CAD", "up to (options included)"),
-          basis: { options: "included", taxes: "included", stage: "maximum" },
-          evidence: ev,
-        },
+        statement(
+          money(total * 1.3, "CAD", "up to (options included)"),
+          "maximum",
+          support,
+          "included",
+        ),
       ],
       allocations: withAllocations
         ? members.map((m, i) => ({
             orgId: m.id,
             money: money(total * (i === 0 ? 0.6 : 0.4 / (members.length - 1))),
-            evidence: ev,
+            evidence: support,
           }))
         : [],
-      repayability: null,
       announcedOn: `${int(2021, 2026)}`,
-      startOn: null,
-      statusAsOf: { state: "unknown", asOf: today },
-      ...verified(ev),
+      evidence: support,
     });
   }
 
   // Other transfer payments (source type O): a distinct family, never counted as a grant or a
   // purchase. Fixed ids and picks, so the random sequence and every other demo id stay unchanged.
-  {
-    const recipient = companies[0]!.org;
-    const funder = organizations.find((o) => o.id === programs[0]!.funderId)!;
-    const ev = [evidence(govDataset, "row other-transfer-1")];
-    agreements.push({
-      id: "agr_demo_other_transfer_1",
-      family: "other_transfer",
-      type: "other_transfer_payment",
-      sourceClassification: {
-        system: "demo-disclosure:agreement_type",
-        code: "O",
-        label: "Other transfer payment",
-      },
-      title: "Strategic technology programme",
-      programId: programs[0]!.id,
-      groupId: null,
-      externalIds: [{ system: "demo-other-transfer", value: "OT-DEMO-1" }],
-      parties: [
-        {
-          orgId: funder.id,
-          role: "funder",
-          evidenceStrength: "party_of_record",
-          reportedName: funder.name,
-        },
-        {
-          orgId: recipient.id,
-          role: "recipient",
-          evidenceStrength: "party_of_record",
-          reportedName: recipient.name,
-        },
-      ],
-      currency: "CAD",
-      disclosureRows: [
-        {
-          reportingPeriod: "2024-2025-Q1",
-          instrument: "original" as const,
-          originalValue: "4000000.00",
-          amendmentValue: null,
-          totalValue: "4000000.00",
-          endOnAsStated: "2027-03-31",
-        },
-      ],
-      valueStatements: [],
-      allocations: [],
-      repayability: null,
-      announcedOn: "2024",
-      startOn: null,
-      statusAsOf: { state: "unknown", asOf: today },
-      ...verified(ev),
-    });
-  }
+  const { program, funder } = programs[0]!;
+  addAgreement({
+    id: "agr_demo_other_transfer_1",
+    family: "other_transfer",
+    type: "other_transfer_payment",
+    sourceClassification: {
+      system: "demo-disclosure:agreement_type",
+      code: "O",
+      label: "Other transfer payment",
+    },
+    title: "Strategic technology programme",
+    programId: program.id,
+    externalIds: [{ system: "demo-other-transfer", value: "OT-DEMO-1" }],
+    parties: [party(funder, "funder"), party(companies[0]!.org, "recipient")],
+    disclosureRows: [originalRow("2024-2025-Q1", "4000000.00")],
+    announcedOn: "2024",
+    evidence: evidence(govDataset, "row other-transfer-1"),
+  });
 
   // ---- Acquisitions ---------------------------------------------------------------------------
   const mature = companies.filter((c) => c.profile > 0.6);
@@ -1055,16 +717,15 @@ export function generateDemoCorpus(options: DemoOptions = {}): Corpus {
     const target = mature.splice(Math.floor(rand() * mature.length), 1)[0]!.org;
     const acquirer = chance(0.7) ? pick(acquirers) : pick(companies).org;
     if (acquirer.id === target.id) continue;
-    const date = `${int(2021, 2026)}-0${int(1, 9)}`;
-    const release = newSource(
+    const date = yearMonth(2021, 2026);
+    const release = addSource(
       "counterparty_release",
-      "T2",
       acquirer.name,
       `${acquirer.name} completes acquisition`,
       date,
     );
     const anonymous = chance(0.3);
-    acquisitions.push({
+    corpus.acquisitions.push({
       id: nextId("acq"),
       targetId: target.id,
       acquirerId: acquirer.id,
@@ -1080,25 +741,10 @@ export function generateDemoCorpus(options: DemoOptions = {}): Corpus {
             },
           ]
         : [],
-      ...verified([evidence(release)]),
+      ...provenance(evidence(release)),
     });
-    addAssertion(target.id, "subsidiary_of", acquirer.id, [evidence(release)], { validFrom: date });
+    addAssertion(target.id, "subsidiary_of", acquirer.id, evidence(release), { validFrom: date });
   }
 
-  return sealDemoCorpus(
-    {
-      schemaVersion: "0.3",
-      isDemo: true,
-      taxonomy,
-      sources,
-      organizations,
-      assertions,
-      rounds,
-      agreements,
-      acquisitions,
-      programs,
-      research,
-    },
-    today,
-  );
+  return sealDemoCorpus(corpus, TODAY);
 }

@@ -1,5 +1,5 @@
 /**
- * Data access boundary (ARCHITECTURE §3). The UI only talks to a DataSource; today it is a static
+ * Data access boundary (ARCHITECTURE §3). The UI only talks to `dataSource`; today it is a static
  * snapshot, later an API. Swapping implementations must not touch components.
  */
 import {
@@ -8,35 +8,18 @@ import {
   type SnapshotManifest,
 } from "../domain/schema/snapshot";
 
-export interface DataSource {
-  load(): Promise<Snapshot>;
-}
-
 /**
  * Why a dataset could not be loaded, in terms a visitor can act on. `message` is shown to people,
  * so it never contains developer instructions or parser jargon.
  */
-export type LoadFailure = "network" | "http" | "damaged" | "incompatible" | "timeout";
 export class DataLoadError extends Error {
   constructor(
-    readonly kind: LoadFailure,
+    readonly kind: "network" | "http" | "damaged" | "incompatible" | "timeout",
     message: string,
   ) {
     super(message);
   }
 }
-
-export class SnapshotIncompatibleError extends DataLoadError {
-  constructor(found: string) {
-    super(
-      "incompatible",
-      `This version of CANDEF cannot read the current data (data format ${found}, expected ${SNAPSHOT_SCHEMA_VERSION}). Reloading the page usually fetches the matching version.`,
-    );
-  }
-}
-
-/** Whole-load budget. A snapshot that has not arrived by then is treated as failed, not pending. */
-export const LOAD_TIMEOUT_MS = 45_000;
 
 /** The top-level parts every reader of a snapshot depends on; checked before anything renders. */
 const REQUIRED_PARTS = [
@@ -50,37 +33,48 @@ const REQUIRED_PARTS = [
   "sources",
   "graph",
   "coverage",
-];
-function assertSnapshotShape(snap: unknown): asserts snap is Snapshot {
-  const ok =
-    typeof snap === "object" &&
-    snap !== null &&
-    REQUIRED_PARTS.every((k) => (snap as Record<string, unknown>)[k] != null) &&
-    Array.isArray((snap as Record<string, unknown>).organizations);
-  if (!ok)
+] as const;
+
+async function get(url: string, what: string, init: RequestInit): Promise<Response> {
+  const res = await fetch(url, init);
+  if (!res.ok)
+    throw new DataLoadError("http", `The ${what} is unavailable right now (HTTP ${res.status}).`);
+  return res;
+}
+
+/** Formats that differ only in the last number can be read. */
+const format = (version: unknown) => String(version).split(".", 2).join(".");
+
+/** Truncated transfers, and hosts that answer a missing file with their HTML page, are not JSON. */
+function parseSnapshot(text: string): Snapshot {
+  let snap: Partial<Snapshot> | null = null;
+  try {
+    snap = JSON.parse(text) as Partial<Snapshot> | null;
+  } catch {
+    // Reported below.
+  }
+  if (!REQUIRED_PARTS.every((part) => snap?.[part] != null) || !Array.isArray(snap?.organizations))
     throw new DataLoadError(
       "damaged",
       "The data file arrived incomplete or damaged. Please try again.",
     );
+  return snap as Snapshot;
 }
 
-export class StaticSnapshotSource implements DataSource {
+export class StaticSnapshotSource {
   constructor(
     private readonly baseUrl: string,
-    private readonly timeoutMs = LOAD_TIMEOUT_MS,
+    /** Whole-load budget. What has not arrived by then is treated as failed, not pending. */
+    private readonly timeoutMs = 45_000,
   ) {}
 
   async load(): Promise<Snapshot> {
     const abort = new AbortController();
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      abort.abort();
-    }, this.timeoutMs);
+    const timer = setTimeout(() => abort.abort(), this.timeoutMs);
     try {
       return await this.fetchSnapshot(abort.signal);
     } catch (e) {
-      if (timedOut)
+      if (abort.signal.aborted)
         throw new DataLoadError(
           "timeout",
           "Loading the data took too long. Check your connection and try again.",
@@ -97,41 +91,23 @@ export class StaticSnapshotSource implements DataSource {
 
   private async fetchSnapshot(signal: AbortSignal): Promise<Snapshot> {
     performance.mark("candef:load-start");
-    const http = (what: string, status: number) =>
-      new DataLoadError("http", `The ${what} is unavailable right now (HTTP ${status}).`);
-    const manifestRes = await fetch(`${this.baseUrl}/manifest.json`, {
+    const index = await get(`${this.baseUrl}/manifest.json`, "dataset index", {
       cache: "no-store",
       signal,
     });
-    if (!manifestRes.ok) throw http("dataset index", manifestRes.status);
-    let manifest: SnapshotManifest;
-    try {
-      manifest = (await manifestRes.json()) as SnapshotManifest;
-    } catch {
+    const manifest = (await index.json().catch(() => null)) as Partial<SnapshotManifest> | null;
+    if (typeof manifest?.current !== "string")
       throw new DataLoadError("damaged", "The dataset index is damaged. Please try again later.");
-    }
-    const [major, minor] = String(manifest?.schemaVersion ?? "").split(".");
-    const [wantMajor, wantMinor] = SNAPSHOT_SCHEMA_VERSION.split(".");
-    if (typeof manifest?.current !== "string" || major === undefined)
-      throw new DataLoadError("damaged", "The dataset index is damaged. Please try again later.");
-    if (major !== wantMajor || minor !== wantMinor)
-      throw new SnapshotIncompatibleError(manifest.schemaVersion);
-    const res = await fetch(`${this.baseUrl}/${manifest.current}`, { signal });
-    if (!res.ok) throw http("data file", res.status);
+    if (format(manifest.schemaVersion) !== format(SNAPSHOT_SCHEMA_VERSION))
+      throw new DataLoadError(
+        "incompatible",
+        `This version of CANDEF cannot read the current data (data format ${manifest.schemaVersion}, expected ${SNAPSHOT_SCHEMA_VERSION}). Reloading the page usually fetches the matching version.`,
+      );
+    const res = await get(`${this.baseUrl}/${manifest.current}`, "data file", { signal });
     // Download and parse are timed separately (performance marks; read by the stress harness).
     const text = await res.text();
     performance.mark("candef:snapshot-downloaded");
-    let snap: unknown;
-    try {
-      snap = JSON.parse(text);
-    } catch {
-      // Truncated transfers, and hosts that answer a missing file with their HTML fallback page.
-      throw new DataLoadError(
-        "damaged",
-        "The data file arrived incomplete or damaged. Please try again.",
-      );
-    }
-    assertSnapshotShape(snap);
+    const snap = parseSnapshot(text);
     performance.mark("candef:snapshot-parsed");
     return snap;
   }
@@ -141,12 +117,7 @@ export class StaticSnapshotSource implements DataSource {
  * Which dataset this build reads (set at build time): `--mode research` → research, `--mode stress`
  * → the synthetic stress dataset (fictional, scale tests only), otherwise the demo.
  */
-export type Dataset = "demo" | "research" | "stress";
-export function datasetFromEnv(value: string | undefined): Dataset {
-  return value === "research" ? "research" : value === "stress" ? "stress" : "demo";
-}
-export const DATASET: Dataset = datasetFromEnv(import.meta.env.VITE_DATASET);
+export const DATASET =
+  (["research", "stress"] as const).find((d) => d === import.meta.env.VITE_DATASET) ?? "demo";
 
-export const defaultDataSource: DataSource = new StaticSnapshotSource(
-  `${import.meta.env.BASE_URL}data/${DATASET}`,
-);
+export const dataSource = new StaticSnapshotSource(`${import.meta.env.BASE_URL}data/${DATASET}`);

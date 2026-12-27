@@ -17,21 +17,10 @@ Isolation:
 ```
 npm run stress:build -- --companies 3000          # build the snapshot only, print metrics
 STRESS_COMPANIES=3000 npm run test:stress          # build, serve and measure the real app
-npx tsx bench/stress/probe-compile.ts 380,1000,3000 # compile time and snapshot size by scale
-npx tsx bench/stress/probe-size.ts 3000            # which parts of the snapshot are large
-npx tsx bench/stress/probe-stress.ts 1000          # hard cases and publication-boundary check
-npx tsx bench/stress/probe-phases.ts 4000,8000     # generation vs compile time
-npx tsx bench/stress/probe-fields.ts               # field sizes in the last built stress snapshot
-npx tsx bench/stress/probe-profile.ts 8000 out.cpuprofile   # CPU profile of compile() only
-npx tsx bench/stress/summarize-profile.ts out.cpuprofile    # hotspots by self and inclusive time
-npx tsx bench/stress/probe-hash.ts 8000            # cost of the canonical snapshot hash
-npx tsx bench/stress/probe-layout.ts 380,3000      # cluster separation of the layout by scale
-npx tsx bench/stress/probe-loader.ts 1000          # YAML research loader at scale (writes .stress/research)
-npx tsx bench/stress/probe-workspace.ts        # owner review workspace built from .stress/research (read-only)
-npx tsx bench/stress/probe-workspace-browser.ts # opens it in Chrome and times load, filters, search, export
-npx tsx bench/stress/probe-search.ts 10000       # company search latency vs the previous rule
-npx tsx bench/stress/profile-loader.ts out.cpuprofile  # CPU profile of that load; summarize with summarize-profile.ts
 ```
+
+The one-off probes behind the 2026-10-14 report (compile, layout, loader, search, workspace timings)
+were removed on 2026-12-23; they are in Git history.
 
 Results are merged into `results/<companies>.json`; `results/baseline/` holds the measurements taken
 before the 2026-10-14 improvements. Findings and before/after numbers:

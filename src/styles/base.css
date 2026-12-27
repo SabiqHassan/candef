@@ -23,13 +23,17 @@ body {
 
 button,
 input,
-select {
+select,
+textarea {
   font: inherit;
   color: inherit;
 }
 
 button {
   cursor: pointer;
+  padding: 0;
+  border: 0;
+  background: none;
 }
 
 a {
@@ -53,6 +57,62 @@ h4 {
   margin: 0;
   font-weight: 600;
   letter-spacing: -0.01em;
+}
+
+h2 {
+  font-size: var(--fs-xl);
+  margin-bottom: var(--s3);
+}
+h3,
+h4 {
+  font-size: var(--fs-md);
+  margin-bottom: var(--s2);
+}
+
+/* Lists are rows of content; one that needs bullets asks for them. */
+:where(ul, ol),
+dl,
+dd {
+  margin: 0;
+}
+:where(ul, ol) {
+  padding: 0;
+  list-style: none;
+}
+dt,
+.muted {
+  color: var(--text-muted);
+}
+.soft {
+  color: var(--text-2);
+}
+.small {
+  font-size: var(--fs-sm);
+}
+.tiny {
+  font-size: var(--fs-xs);
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--fs-sm);
+}
+th,
+td {
+  text-align: left;
+  border-bottom: 1px solid var(--line);
+}
+th {
+  font-weight: 500;
+}
+thead th {
+  color: var(--text-muted);
+}
+
+code {
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
 }
 
 .num {
@@ -97,6 +157,5 @@ h4 {
 
 /* Our search fields provide their own clear button. */
 input[type="search"]::-webkit-search-cancel-button {
-  -webkit-appearance: none;
   appearance: none;
 }

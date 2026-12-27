@@ -2,7 +2,7 @@
 
 **Who this is for:** any researcher, whether the owner, a Claude session or a supervised subagent, adding a real company to `research/`. Follow it step by step. The tooling (`npm run candef -- …`, see `research/README.md`) enforces much of it. The rest is judgement, and the owner's review is the final check.
 
-**Status:** M3 tooling exists. **Pilot research starts only after the owner reviews the M0.5 records** (`docs/DECISION_QUEUE.md` Q1) and approves a taxonomy (Q2).
+**Status:** in use since October 2026. In Claude Code it is also the skill `research-company` (`.claude/skills/`).
 
 ## Non-negotiables (CLAUDE.md)
 

@@ -12,39 +12,36 @@ import { readFileSync } from "node:fs";
 import { extname, resolve } from "node:path";
 import { loadResearchCorpus } from "../../pipeline/research/load";
 import { verificationRead } from "../../pipeline/research/verificationRead";
+import { args, cache, flag, researchDir } from "./cli";
 
-const args = process.argv.slice(2);
-const flag = (n: string) =>
-  args.includes(`--${n}`) ? args[args.indexOf(`--${n}`) + 1] : undefined;
 const sourceId = args.find((a) => a.startsWith("src_"));
 if (!sourceId) {
   console.error("usage: verification-read.ts <sourceId> [--file <path>]");
   process.exit(1);
 }
-const loaded = loadResearchCorpus(resolve(flag("dir") ?? "research"));
-if (!loaded.corpus) throw new Error("research/ does not validate");
+const { corpus } = loadResearchCorpus(researchDir);
+if (!corpus) throw new Error("research/ does not validate");
 const file = flag("file");
-const ext = file ? extname(file).toLowerCase() : "";
-const out = await verificationRead(loaded.corpus, sourceId, {
-  cacheDir: resolve(flag("cache") ?? "research-cache"),
+const TYPES: Record<string, string> = {
+  ".pdf": "application/pdf",
+  ".html": "text/html",
+  ".htm": "text/html",
+};
+const out = await verificationRead(corpus, sourceId, {
+  cacheDir: cache,
   file: file
     ? {
         bytes: readFileSync(resolve(file)),
-        type:
-          ext === ".pdf" ? "application/pdf" : /\.html?$/.test(ext) ? "text/html" : "text/plain",
+        type: TYPES[extname(file).toLowerCase()] ?? "text/plain",
       }
     : undefined,
 });
 console.log(
   `${out.url}\n  read ${out.readAt} (${out.method}), text sha256 ${out.textSha256.slice(0, 12)}…, ${out.textLength} chars`,
 );
-for (const [id, r] of Object.entries(out.records)) {
-  const found = r.parts.filter((p) => p.found).length;
-  console.log(
-    `  ${id}: ${found}/${r.parts.length} value(s) found${r.parts
-      .filter((p) => !p.found)
-      .map((p) => `\n      NOT FOUND ${p.part} "${p.value}"`)
-      .join("")}`,
-  );
+for (const [id, { parts }] of Object.entries(out.records)) {
+  const missing = parts.filter((p) => !p.found);
+  console.log(`  ${id}: ${parts.length - missing.length}/${parts.length} value(s) found`);
+  for (const p of missing) console.log(`      NOT FOUND ${p.part} "${p.value}"`);
 }
 console.log(`  entity names on the page: ${JSON.stringify(out.entityNamed)}`);

@@ -2,6 +2,7 @@
  * Field resolution: turns assertions + research ledger into display facts with an explicit state.
  * Missing information never becomes a claim that nothing exists (P-19).
  */
+import { groupBy, latestBy } from "../../src/domain/collections";
 import type {
   Assertion,
   Corpus,
@@ -26,18 +27,8 @@ export const SINGLE_VALUED: ReadonlySet<Predicate> = new Set([
   "managed_by",
 ]);
 
-export const TOPIC_OF: Record<Predicate, ResearchTopic> = {
-  legal_name: "identity",
-  hq_location: "identity",
-  founded_year: "identity",
-  public_listing: "identity",
-  subsidiary_of: "identity",
-  predecessor_of: "identity",
-  division_of: "identity",
-  managed_by: "identity",
-  website: "identity",
-  operations_location: "identity",
-  registry_id: "identity",
+/** The research topic that covers a predicate, when it is not "identity". */
+const TOPIC_OF: Partial<Record<Predicate, ResearchTopic>> = {
   total_raised_as_stated: "financing",
   description: "eligibility",
   classified_as: "eligibility",
@@ -45,13 +36,18 @@ export const TOPIC_OF: Record<Predicate, ResearchTopic> = {
   role_held: "people",
 };
 
+/** States that end a record: it is no longer a current claim or a lead. */
 export const INACTIVE = new Set(["superseded", "retracted", "rejected"]);
 
 export class FactIndex {
-  private bySubject = new Map<string, Assertion[]>();
-  private byId = new Map<string, Assertion>();
-  private research = new Map<string, ResearchAttempt[]>();
-  private sources: Map<string, Source>;
+  /** Current and proposed values by `subject|predicate`, never a rejected or replaced one. */
+  private readonly current: Map<string, Assertion[]>;
+  private readonly byId: Map<string, Assertion>;
+  private readonly sources: Map<string, Source>;
+  /** Attempts by `subject|topic`. */
+  private readonly research: Map<string, ResearchAttempt[]>;
+  /** Approved values that an approved correction (`supersedes`) of the same fact has replaced. */
+  private readonly replaced = new Set<string>();
 
   constructor(
     corpus: Corpus,
@@ -59,19 +55,26 @@ export class FactIndex {
     /** Share build: verified assertions no supporting source allows sharing (D-21 section 8). */
     private readonly withheld: ReadonlySet<string> = new Set(),
   ) {
-    for (const a of corpus.assertions) {
-      this.byId.set(a.id, a);
-      const list = this.bySubject.get(a.subjectId) ?? [];
-      list.push(a);
-      this.bySubject.set(a.subjectId, list);
-    }
-    for (const r of corpus.research) {
-      const key = `${r.subjectId}|${r.topic}`;
-      const list = this.research.get(key) ?? [];
-      list.push(r);
-      this.research.set(key, list);
-    }
+    this.byId = new Map(corpus.assertions.map((a) => [a.id, a]));
     this.sources = new Map(corpus.sources.map((s) => [s.id, s]));
+    this.research = groupBy(corpus.research, (r) => `${r.subjectId}|${r.topic}`);
+    // Approving a correction does not edit the record it corrects, so the old one still says
+    // `verified`. Without this both would count as current and the fact would read "disputed".
+    for (const a of corpus.assertions) {
+      if (!a.supersedes || !this.approved(a)) continue;
+      const old = this.supersededBy(a);
+      if (old && old.id !== a.id) this.replaced.add(old.id);
+    }
+    this.current = groupBy(
+      corpus.assertions.filter((a) => !INACTIVE.has(a.verification) && !this.replaced.has(a.id)),
+      (a) => `${a.subjectId}|${a.predicate}`,
+    );
+  }
+
+  /** The earlier value of the same fact that `a` says it replaces, if it is on file. */
+  private supersededBy(a: Assertion): Assertion | undefined {
+    const old = a.supersedes ? this.byId.get(a.supersedes) : undefined;
+    return old?.subjectId === a.subjectId && old.predicate === a.predicate ? old : undefined;
   }
 
   /** Evidence rule per predicate (§4). Demo corpora still have to satisfy it. */
@@ -96,16 +99,18 @@ export class FactIndex {
     return this.verifiedValue(a) && !this.withheld.has(a.id);
   }
 
+  private approved(a: Assertion): boolean {
+    return hasValidReview("assertion", a) && this.meetsEvidenceRule(a);
+  }
+
   private verifiedValue(a: Assertion): boolean {
-    return (
-      !INACTIVE.has(a.verification) && hasValidReview("assertion", a) && this.meetsEvidenceRule(a)
-    );
+    return !this.replaced.has(a.id) && this.approved(a);
   }
 
   /** A once-approved value that a newer assertion replaced: shown as history, never as current. */
   isHistory(a: Assertion): boolean {
     return (
-      a.verification === "superseded" &&
+      (a.verification === "superseded" || this.replaced.has(a.id)) &&
       hasIntactReview("assertion", a) &&
       this.meetsEvidenceRule(a)
     );
@@ -114,13 +119,12 @@ export class FactIndex {
   /** Supersession chain behind a current assertion, newest first (DATA_SCHEMA §7). */
   private history<T>(current: Assertion, map: (v: unknown) => T): NonNullable<Fact<T>["history"]> {
     const out: NonNullable<Fact<T>["history"]> = [];
-    const seen = new Set<string>([current.id]);
+    const seen = new Set([current.id]);
     let cur = current;
-    while (cur.supersedes && !seen.has(cur.supersedes)) {
-      seen.add(cur.supersedes);
-      const old = this.byId.get(cur.supersedes);
-      if (!old || old.subjectId !== current.subjectId || old.predicate !== current.predicate) break;
-      if (this.isHistory(old))
+    for (let old = this.supersededBy(cur); old && !seen.has(old.id); old = this.supersededBy(cur)) {
+      seen.add(old.id);
+      // A correction that only adds an end date repeats the value: nothing earlier to show.
+      if (this.isHistory(old) && canonicalJson(old.value) !== canonicalJson(current.value))
         out.push({
           value: map(old.value),
           assertionIds: [old.id],
@@ -133,24 +137,11 @@ export class FactIndex {
   }
 
   researchState(subjectId: string, topic: ResearchTopic): ResearchState {
-    const attempts = (this.research.get(`${subjectId}|${topic}`) ?? [])
-      .slice()
-      .sort((x, y) => (x.at < y.at ? 1 : -1));
-    const latest = attempts[0];
+    const latest = latestBy(this.research.get(`${subjectId}|${topic}`) ?? [], (r) => r.at);
     if (!latest) return { state: "not_researched", lastAt: null, nextReview: null, outcome: null };
-    const stale = latest.nextReview !== null && latest.nextReview < this.today;
-    return {
-      state: stale ? "stale" : "researched",
-      lastAt: latest.at,
-      nextReview: latest.nextReview,
-      outcome: latest.outcome,
-    };
-  }
-
-  assertions(subjectId: string, predicate: Predicate): Assertion[] {
-    return (this.bySubject.get(subjectId) ?? []).filter(
-      (a) => a.predicate === predicate && !INACTIVE.has(a.verification),
-    );
+    const { at: lastAt, nextReview, outcome } = latest;
+    const stale = nextReview !== null && nextReview < this.today;
+    return { state: stale ? "stale" : "researched", lastAt, nextReview, outcome };
   }
 
   fact<T>(
@@ -158,84 +149,79 @@ export class FactIndex {
     predicate: Predicate,
     map: (v: unknown) => T = (v) => v as T,
   ): Fact<T> {
-    const all = this.assertions(subjectId, predicate);
-    const verified = all.filter((a) => this.publishable(a));
+    const reported = this.current.get(`${subjectId}|${predicate}`) ?? [];
+    const verified = reported.filter((a) => this.publishable(a));
+    if (!verified.length) return this.missing(subjectId, predicate, reported);
+
     // Rule (b), defect 2 (SELECTION.md): for a single-valued predicate, a value whose validTo is in
     // the past is history, not a competing current value. It is shown as "previously …" with its end
     // date. Only when every value has ended does the compiler fall back to treating them all alike.
+    const single = SINGLE_VALUED.has(predicate);
     const ended = (a: Assertion) => a.validTo !== null && a.validTo < this.today;
-    const past = SINGLE_VALUED.has(predicate) ? verified.filter(ended) : [];
-    const pub =
-      past.length && past.length < verified.length ? verified.filter((a) => !ended(a)) : verified;
-    if (pub.length > 0) {
-      const distinct = new Map<string, Assertion[]>();
-      for (const a of pub) {
-        const key = canonicalJson(a.value);
-        distinct.set(key, [...(distinct.get(key) ?? []), a]);
-      }
-      const groups = [...distinct.values()];
-      const first = groups[0]![0]!;
-      if (SINGLE_VALUED.has(predicate) && groups.length > 1) {
-        return {
-          value: null,
-          state: "disputed",
-          epistemic: first.epistemic,
-          assertionIds: pub.map((a) => a.id),
-          asOf: first.asOf,
-          alternatives: groups.map((g) => ({
-            value: map(g[0]!.value),
-            assertionIds: g.map((a) => a.id),
-          })),
-        };
-      }
-      const preferred = pub.find((a) => a.primary) ?? first;
-      const history = [
-        ...this.history(preferred, map),
-        ...(pub === verified ? [] : past)
-          .slice()
-          .sort((x, y) => (x.validTo! < y.validTo! ? 1 : -1))
-          .map((a) => ({
-            value: map(a.value),
-            assertionIds: [a.id],
-            asOf: a.asOf,
-            replacedOn: a.validTo,
-          })),
-      ];
-      return {
-        value: map(preferred.value),
-        state: "verified",
-        epistemic: preferred.epistemic,
-        assertionIds: [preferred.id],
-        asOf: preferred.asOf,
-        ...(history.length ? { history } : {}),
-      };
-    }
-    if (all.some((a) => this.withheld.has(a.id) && this.verifiedValue(a)))
-      // Verified, but not shareable in this edition: say so rather than leave a silent gap.
-      return { value: null, state: "withheld", epistemic: null, assertionIds: [], asOf: null };
-    if (all.length > 0) {
-      // Something was reported but is not verified: the value is withheld.
+    const running = verified.filter((a) => !ended(a));
+    const current = single && running.length ? running : verified;
+    const first = current[0]!;
+    const groups = [...groupBy(current, (a) => canonicalJson(a.value)).values()];
+    if (single && groups.length > 1)
       return {
         value: null,
-        state: "unconfirmed",
-        epistemic: null,
-        assertionIds: all.map((a) => a.id),
-        asOf: null,
+        state: "disputed",
+        epistemic: first.epistemic,
+        assertionIds: current.map((a) => a.id),
+        asOf: first.asOf,
+        alternatives: groups.map((g) => ({
+          value: map(g[0]!.value),
+          assertionIds: g.map((a) => a.id),
+        })),
       };
-    }
-    const research = this.researchState(subjectId, TOPIC_OF[predicate]);
+    const preferred = current.find((a) => a.primary) ?? first;
+    const history = [
+      ...this.history(preferred, map),
+      ...verified
+        .filter((a) => !current.includes(a))
+        .sort((x, y) => (x.validTo! < y.validTo! ? 1 : -1))
+        .map((a) => ({
+          value: map(a.value),
+          assertionIds: [a.id],
+          asOf: a.asOf,
+          replacedOn: a.validTo,
+        })),
+    ];
     return {
-      value: null,
-      state: research.state === "not_researched" ? "not_researched" : "not_found",
-      epistemic: null,
-      assertionIds: [],
-      asOf: research.lastAt,
+      value: map(preferred.value),
+      state: "verified",
+      epistemic: preferred.epistemic,
+      assertionIds: [preferred.id],
+      asOf: preferred.asOf,
+      // Every value has ended: say when, so an ended value is never read as current.
+      ...(ended(preferred) ? { endedOn: preferred.validTo! } : {}),
+      ...(history.length ? { history } : {}),
     };
+  }
+
+  /** Why a fact has no value to show. */
+  private missing(subjectId: string, predicate: Predicate, reported: Assertion[]): Fact<never> {
+    const fact = (
+      state: Fact<never>["state"],
+      assertionIds: string[] = [],
+      asOf: string | null = null,
+    ) => ({ value: null, state, epistemic: null, assertionIds, asOf });
+    // Verified, but not shareable in this edition: say so rather than leave a silent gap.
+    if (reported.some((a) => this.withheld.has(a.id) && this.verifiedValue(a)))
+      return fact("withheld");
+    // Something was reported but is not verified: the value is withheld.
+    if (reported.length)
+      return fact(
+        "unconfirmed",
+        reported.map((a) => a.id),
+      );
+    const { state, lastAt } = this.researchState(subjectId, TOPIC_OF[predicate] ?? "identity");
+    return fact(state === "not_researched" ? "not_researched" : "not_found", [], lastAt);
   }
 
   /** Every publishable value of a multi-valued predicate. */
   values<T>(subjectId: string, predicate: Predicate): { value: T; assertion: Assertion }[] {
-    return this.assertions(subjectId, predicate)
+    return (this.current.get(`${subjectId}|${predicate}`) ?? [])
       .filter((a) => this.publishable(a))
       .map((a) => ({ value: a.value as T, assertion: a }));
   }

@@ -15,6 +15,6 @@
     "noUncheckedIndexedAccess": true,
     "jsx": "react-jsx"
   },
-  "include": ["src", "bench", "tests", "pipeline", "vite.config.ts", "vitest.config.ts"],
+  "include": ["src", "bench", "tests", "pipeline", "mcp", "vite.config.ts", "vitest.config.ts"],
   "exclude": ["experiments", "node_modules", "dist"]
 }

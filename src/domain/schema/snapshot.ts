@@ -3,7 +3,22 @@
  * Produced only by the compiler. Every display field carries an explicit data state, so the UI can
  * never present missing, unconfirmed or undisclosed information as a fact.
  */
-import type { Epistemic, Money, OrgKind, ResearchTopic, PredecessorValue } from "./corpus";
+import type {
+  Acquisition,
+  Agreement,
+  Assertion,
+  Evidence,
+  FinancingRound,
+  Money,
+  Organization,
+  Participation,
+  Disclosure,
+  PredecessorValue,
+  ResearchAttempt,
+  ReviewBasis,
+  Source,
+  TaxonomyNode,
+} from "./corpus";
 
 export const SNAPSHOT_SCHEMA_VERSION = "0.7.0";
 
@@ -28,9 +43,11 @@ export type FieldState =
 export interface Fact<T> {
   value: T | null;
   state: FieldState;
-  epistemic: Epistemic | null;
+  epistemic: Assertion["epistemic"] | null;
   assertionIds: string[];
   asOf: string | null;
+  /** The value stopped being true on this date and nothing has replaced it (e.g. a merged company). */
+  endedOn?: string;
   /** For `disputed`: every competing verified value. */
   alternatives?: { value: T; assertionIds: string[] }[];
   /** Earlier approved values replaced by supersession, newest first. Never the current value. */
@@ -51,12 +68,11 @@ export interface SegmentRef {
   sectorLabel: string;
 }
 
-export type OwnershipStatus = "independent" | "subsidiary" | "unknown";
-export type OperatingStatus = "operating" | "acquired" | "discontinued";
-
 export interface MoneyTotal {
   currency: string;
   amount: string;
+  /** Set when any amount in the sum is approximate; the total then keeps the "≈" mark. */
+  approximate?: true;
 }
 
 export interface FinancingSummary {
@@ -66,6 +82,8 @@ export interface FinancingSummary {
   roundsWithStatedAmount?: number;
   /** Per currency, never converted. Sums only resolved primary rounds. */
   totals: MoneyTotal[];
+  /** How many verified rounds the totals add up; the rest lack a usable currency, proceeds or basis. */
+  roundsInTotal?: number;
   latestStage: string | null;
   latestRoundDate: string | null;
   flags: string[];
@@ -75,15 +93,10 @@ export interface ResearchState {
   state: "researched" | "not_researched" | "stale";
   lastAt: string | null;
   nextReview: string | null;
-  outcome: "found" | "none_found" | "partial" | null;
+  outcome: ResearchAttempt["outcome"] | null;
 }
 
-export interface OrgView {
-  id: string;
-  slug: string;
-  name: string;
-  kind: OrgKind;
-  isDemo: boolean;
+export interface OrgView extends Pick<Organization, "id" | "slug" | "name" | "kind" | "isDemo"> {
   /** universe: Canadian-HQ eligible company; contextual: shown only to explain relationships. */
   scope: "universe" | "contextual";
   legalName: Fact<string>;
@@ -95,7 +108,7 @@ export interface OrgView {
   listing: Fact<{ exchange: string; ticker: string }>;
   marketStatus: "public" | "private" | "unknown";
   ownership: {
-    status: OwnershipStatus;
+    status: "independent" | "subsidiary" | "unknown";
     parentId: string | null;
     since: string | null;
     parentIsForeign: boolean | null;
@@ -106,10 +119,10 @@ export interface OrgView {
      * State of the parent-company fact itself, so "no parent found" is never shown as a claim of
      * independence (0.6.x; optional for older snapshots).
      */
-    parentState?: Fact<string>["state"];
+    parentState?: FieldState;
     parentAsOf?: string | null;
   };
-  operating: OperatingStatus;
+  operating: "operating" | "acquired" | "discontinued";
   lineage?: (PredecessorValue & {
     direction: "predecessor_of" | "successor_of";
     assertionIds: string[];
@@ -125,7 +138,7 @@ export interface OrgView {
   /** Verified registry identifiers (corporation number, business number…). Optional for older snapshots. */
   identifiers?: { system: string; value: string; assertionIds: string[] }[];
   financing: FinancingSummary | null;
-  research: Partial<Record<ResearchTopic, ResearchState>>;
+  research: Partial<Record<ResearchAttempt["topic"], ResearchState>>;
   /** Relative graph prominence (documented relationship count, compressed). */
   weight: number;
 }
@@ -137,44 +150,37 @@ export interface OrgView {
 export interface Citation {
   sourceId: string;
   locator: string;
-  quality: "body" | "headline" | "related_link" | "metadata";
+  quality: Evidence["locatorQuality"];
 }
 
-export interface RoundView {
-  id: string;
-  companyId: string;
+export interface RoundView extends Pick<
+  FinancingRound,
+  | "id"
+  | "companyId"
+  | "stage"
+  | "eventState"
+  | "instrument"
+  | "proceeds"
+  | "participantsCompleteness"
+  | "verification"
+  | "epistemic"
+> {
   label: string | null;
-  stage: string | null;
   date: string | null;
-  eventState: string;
-  instrument: string;
-  proceeds: string;
   resolved: {
     status: "resolved" | "unclear" | "undisclosed";
     money: Money | null;
     note: string | null;
   };
-  disclosures: {
-    id: string;
-    date: string;
-    kind: string;
-    amount: Money;
-    amountBasis: string;
-    amountNature: string;
-    citations: Citation[];
-  }[];
-  participants: {
-    investorId: string;
-    vehicleId: string | null;
-    role: string;
-    reportedName: string;
+  disclosures: (Pick<
+    Disclosure,
+    "id" | "date" | "kind" | "amount" | "amountBasis" | "amountNature"
+  > & { citations: Citation[] })[];
+  participants: (Pick<Participation, "investorId" | "vehicleId" | "role" | "reportedName"> & {
     citations: Citation[];
     /** Disclosures (tranches) this investor took part in, when the source says so. Optional for older snapshots. */
     disclosureIds?: string[];
-  }[];
-  participantsCompleteness: string;
-  verification: string;
-  epistemic: Epistemic;
+  })[];
   sourceIds: string[];
   /** Locator-level evidence for the round itself (disclosures and participants carry their own). */
   citations: Citation[];
@@ -186,16 +192,23 @@ export interface AttributionView {
   basis: "allocation" | "sole_party" | "consortium_undisclosed" | "not_applicable";
 }
 
-export interface AgreementView {
-  id: string;
-  family: "procurement" | "grant_contribution" | "partnership" | "other_transfer";
-  type: string;
-  /** The source's own classification, verbatim (for example TBS agreement_type O). Null if none. */
-  sourceClassification?: { system: string; code: string; label: string } | null;
-  title: string;
+export interface AgreementView extends Pick<
+  Agreement,
+  | "id"
+  | "family"
+  | "type"
+  | "sourceClassification"
+  | "title"
+  | "parties"
+  | "announcedOn"
+  | "startOn"
+  | "repayability"
+  | "externalIds"
+  | "verification"
+  | "epistemic"
+> {
   programName: string | null;
   counterpartyId: string | null;
-  parties: { orgId: string; role: string; evidenceStrength: string; reportedName: string }[];
   /** Latest disclosure row total (T1), else first value statement. */
   currentValue: Money | null;
   originalValue: string | null;
@@ -203,62 +216,41 @@ export interface AgreementView {
   currency?: string;
   valueBasis: string;
   valueStatements: { money: Money; basis: string; sourceIds: string[]; citations: Citation[] }[];
-  rows: {
-    reportingPeriod: string;
-    instrument: string;
-    amendmentValue: string | null;
-    totalValue: string | null;
-    endOnAsStated: string | null;
+  rows: (Omit<Agreement["disclosureRows"][number], "originalValue"> & {
     /** The source row this disclosure row was read from, when the record keeps one citation per row. */
     citation: Citation | null;
-  }[];
+  })[];
   attributions: AttributionView[];
-  announcedOn: string | null;
-  /** Start date as disclosed; shown when no announcement date is recorded. */
-  startOn: string | null;
-  status: { state: string; asOf: string };
-  repayability: string | null;
-  externalIds: { system: string; value: string }[];
-  verification: string;
-  epistemic: Epistemic;
+  status: Agreement["statusAsOf"];
   sourceIds: string[];
   citations: Citation[];
   /** CAD value used for the overview drawing threshold (P-16); null if not comparable. */
   thresholdValueCad: number | null;
 }
 
-export interface AcquisitionView {
-  id: string;
-  targetId: string;
-  acquirerId: string;
+export interface AcquisitionView extends Pick<
+  Acquisition,
+  "id" | "targetId" | "acquirerId" | "consideration"
+> {
   announcedOn: string | null;
   completedOn: string | null;
-  consideration: Money;
   /** Count of anonymous-source reports withheld under P-18 (values never exposed). */
   withheldReports: number;
   sourceIds: string[];
   citations: Citation[];
 }
 
-export interface AssertionView {
-  id: string;
+export interface AssertionView extends Pick<Assertion, "id" | "epistemic"> {
   label: string;
-  epistemic: Epistemic;
   verification: string;
   evidence: Citation[];
   review: { by: string; at: string } | null;
 }
 
-export interface SourceView {
-  id: string;
-  publisher: string;
-  title: string;
-  url: string;
-  tier: string;
-  kind: string;
-  publishedOn: string | null;
-  retrievedAt: string;
-}
+export type SourceView = Pick<
+  Source,
+  "id" | "publisher" | "title" | "url" | "tier" | "kind" | "publishedOn" | "retrievedAt"
+>;
 
 /**
  * When one record behind a relationship line happened (docs/TIME_VIEW.md). Dates are partial ISO
@@ -298,17 +290,19 @@ export interface GraphEdgeView {
   memberEdgeIds?: string[];
 }
 
+export type Vec3 = [number, number, number];
+
 export interface GraphView {
   /** World positions; companies identical in every lens (D-07). */
-  positions: Record<string, [number, number, number]>;
-  anchors: { id: string; label: string; position: [number, number, number] }[];
+  positions: Record<string, Vec3>;
+  anchors: { id: string; label: string; position: Vec3 }[];
   /** Subsector cluster anchors (Industry lens; labelled only when zoomed in). Optional. */
   subAnchors?: {
     id: string;
     label: string;
     sectorId: string;
     subsectorId: string;
-    position: [number, number, number];
+    position: Vec3;
   }[];
   lenses: {
     capital: { institutionIds: string[]; edges: GraphEdgeView[]; bundles: GraphEdgeView[] };
@@ -339,18 +333,11 @@ export interface CoverageView {
 }
 
 /**
- * How a published record was verified (docs/VERIFICATION_TIERS.md section 9), in plain words for
+ * How a published record was verified (docs/VERIFICATION.md section 6), in plain words for
  * the citation card and the dossier's evidence list. `draft` appears only in the local preview.
  */
 export interface VerificationView {
-  kind:
-    | "tier1_dataset_match"
-    | "tier2_source_check"
-    | "owner_judgement"
-    | "owner_record"
-    | "policy_clearance"
-    | "licensed"
-    | "draft";
+  kind: ReviewBasis["kind"] | "licensed" | "draft";
   /** ISO date the check or review ran; null for drafts. */
   at: string | null;
   label: string;
@@ -369,7 +356,7 @@ export interface Snapshot {
     /** A local preview built from simulated approvals: never deployable. */
     preview?: boolean;
   };
-  taxonomy: { id: string; parentId: string | null; label: string; definition: string }[];
+  taxonomy: TaxonomyNode[];
   organizations: OrgView[];
   /** Old slug → surviving slug for merged organizations (optional). */
   redirects?: Record<string, string>;

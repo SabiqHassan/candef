@@ -4,22 +4,17 @@
  * only: never logged, never written to a file, never part of a request log.
  *
  * The Anthropic SDK is loaded on demand, only inside a run that has a key, so installing it is a
- * separate, deliberate step and this module adds no dependency. Tests use FakeClient (no network).
+ * separate, deliberate step and this module adds no dependency. Tests use a fake client (no network).
  */
-import {
-  parseVerdictLines,
-  TRIAGE_INSTRUCTIONS,
-  type TriageJudge,
-  type TriageLine,
-} from "./triage";
+import { parseVerdictLines, TRIAGE_INSTRUCTIONS, type TriageJudge } from "./triage";
+import { estimateTokens } from "./util";
 
-export interface Completion {
-  text: string;
-  inputTokens: number;
-  outputTokens: number;
-}
 export interface ModelClient {
-  complete(args: { system: string; user: string; maxTokens: number }): Promise<Completion>;
+  complete(args: {
+    system: string;
+    user: string;
+    maxTokens: number;
+  }): Promise<{ text: string; inputTokens: number; outputTokens: number }>;
 }
 
 /** List prices, USD per million tokens (cached from the API skill 2026-10-06; re-check before a run). */
@@ -29,29 +24,19 @@ export const PRICES: Record<string, { input: number; output: number }> = {
   "claude-opus-5-5": { input: 4, output: 20 },
 };
 
-/** Rough token count for planning only (about 3.5 characters per token); real usage is metered. */
-export const estimateTokens = (text: string) => Math.ceil(text.length / 3.5);
-
-export interface CostEstimate {
-  inputTokens: number;
-  outputTokens: number;
-  usd: number;
+function cost(model: string, inputTokens: number, outputTokens: number): number {
+  const price = PRICES[model];
+  if (!price) throw new Error(`no price known for ${model}`);
+  return (inputTokens * price.input + outputTokens * price.output) / 1_000_000;
 }
 
 /** Estimated cost of triaging `texts` in batches: instructions repeat per batch, ~25 output tokens each. */
-export function estimateCost(texts: string[], batchSize: number, model: string): CostEstimate {
-  const price = PRICES[model];
-  if (!price) throw new Error(`no price known for ${model}`);
-  const batches = Math.ceil(texts.length / batchSize);
+export function estimateCost(texts: string[], batchSize: number, model: string) {
   const inputTokens =
     texts.reduce((s, t) => s + estimateTokens(t), 0) +
-    batches * estimateTokens(TRIAGE_INSTRUCTIONS);
+    Math.ceil(texts.length / batchSize) * estimateTokens(TRIAGE_INSTRUCTIONS);
   const outputTokens = texts.length * 25;
-  return {
-    inputTokens,
-    outputTokens,
-    usd: (inputTokens * price.input + outputTokens * price.output) / 1_000_000,
-  };
+  return { inputTokens, outputTokens, usd: cost(model, inputTokens, outputTokens) };
 }
 
 export class BudgetExceeded extends Error {}
@@ -66,19 +51,16 @@ export class ApiTriageJudge implements TriageJudge {
     private readonly model: string,
     private readonly maxUsd: number,
   ) {
-    if (!PRICES[model]) throw new Error(`no price known for ${model}`);
+    cost(model, 0, 0); // refuses a model without a known price
     if (!(maxUsd > 0)) throw new Error("a positive --max-usd cap is required");
     this.name = `api:${model}`;
   }
 
-  async judgeBatch(profiles: { n: number; text: string }[]): Promise<TriageLine[]> {
+  async judgeBatch(profiles: { text: string }[]) {
     const user = profiles.map((p) => p.text).join("\n\n");
+    const maxTokens = profiles.length * 40;
     // Refuse before the call if even the estimated cost of this batch would pass the cap.
-    const price = PRICES[this.model]!;
-    const worst =
-      (estimateTokens(TRIAGE_INSTRUCTIONS + user) * price.input +
-        profiles.length * 40 * price.output) /
-      1_000_000;
+    const worst = cost(this.model, estimateTokens(TRIAGE_INSTRUCTIONS + user), maxTokens);
     if (this.spentUsd + worst > this.maxUsd)
       throw new BudgetExceeded(
         `stopping: spent $${this.spentUsd.toFixed(4)} and the next batch could cost $${worst.toFixed(4)}, over the $${this.maxUsd} cap`,
@@ -86,27 +68,11 @@ export class ApiTriageJudge implements TriageJudge {
     const done = await this.client.complete({
       system: TRIAGE_INSTRUCTIONS,
       user,
-      maxTokens: Math.max(256, profiles.length * 40),
+      maxTokens: Math.max(256, maxTokens),
     });
     this.calls++;
-    this.spentUsd +=
-      (done.inputTokens * price.input + done.outputTokens * price.output) / 1_000_000;
+    this.spentUsd += cost(this.model, done.inputTokens, done.outputTokens);
     return parseVerdictLines(done.text);
-  }
-}
-
-/** Deterministic client for tests: answers from a function, counts usage by text length. */
-export class FakeClient implements ModelClient {
-  calls = 0;
-  constructor(private readonly answer: (user: string) => string) {}
-  async complete(args: { system: string; user: string; maxTokens: number }): Promise<Completion> {
-    this.calls++;
-    const text = this.answer(args.user);
-    return {
-      text,
-      inputTokens: estimateTokens(args.system + args.user),
-      outputTokens: estimateTokens(text),
-    };
   }
 }
 

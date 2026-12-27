@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { assertMagnitude, assertNegativeControl, buildIndex, matchRecipient } from "./match";
+import {
+  assertMagnitudeCounts,
+  assertNegativeControl,
+  buildIndex,
+  countMagnitude,
+  matchRecipient,
+} from "./match";
+import type { MatchResult } from "./match";
 
 const entity = {
   orgId: "org_fictional_alpha",
@@ -65,6 +72,11 @@ describe("exact recipient matching", () => {
     ).toThrow(/negative control/i);
   });
   it("counts ambiguous candidates in the magnitude gate", () => {
+    const assertMagnitude = (results: MatchResult[], totalRows: number, maxPerOrg?: number) => {
+      const counts = new Map<string, number>();
+      for (const result of results) countMagnitude(result, counts);
+      assertMagnitudeCounts(counts, totalRows, maxPerOrg);
+    };
     const result = match(entity.names);
     expect(() => assertMagnitude([result, result], 2, 1)).toThrow(/magnitude/i);
     expect(() =>

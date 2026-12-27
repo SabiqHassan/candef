@@ -9,23 +9,14 @@
  * stored rows before an answer is shown (the agent falls back to a plain search otherwise).
  */
 import { createServer } from "node:http";
-import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
-import {
-  modelFromConfig,
-  NoKeyError,
-  runAgent,
-  SearchProviders,
-} from "../pipeline/ingest/gov/ask/search/agent";
+import { arg } from "../pipeline/arg";
+import { readProviders } from "../pipeline/ingest/gov/ask/search/askCommand";
 import { answerMd } from "../pipeline/ingest/gov/ask/search/card";
-import { defaultPaths, LeadStore } from "../pipeline/ingest/gov/ask/search/index";
+import { LeadStore } from "../pipeline/ingest/gov/ask/search/index";
 
 const root = process.cwd();
-const portAt = process.argv.indexOf("--port");
-const port = portAt >= 0 ? Number(process.argv[portAt + 1]) : 4300;
-const store = new LeadStore(defaultPaths(root));
-const dir = join(root, "research-cache", "grant-ask");
+const port = Number(arg("--port") ?? 4300);
+const store = new LeadStore(root);
 
 const PAGE = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Grants search</title>
@@ -57,23 +48,11 @@ catch(e){out.textContent="Request failed: "+e}finally{go.disabled=false}}
 document.getElementById("f").onsubmit=e=>{e.preventDefault();ask()};
 </script></main></body></html>`;
 
-async function answer(
-  question: string,
-): Promise<{ answer?: string; error?: string; note?: string }> {
-  const cfgFile = join(dir, "search-providers.json");
-  if (!existsSync(cfgFile))
-    return { error: `Missing ${cfgFile}. See docs/LEADS_SEARCH.md ("Adding a key").` };
-  const cfg = SearchProviders.parse(JSON.parse(await readFile(cfgFile, "utf8")));
-  const keysFile = join(dir, "keys.env");
-  const keysText = existsSync(keysFile) ? await readFile(keysFile, "utf8") : "";
+async function answer(question: string) {
+  const { file, ask } = await readProviders(store, root);
+  if (!ask) return { error: `Missing ${file}. See docs/LEADS_SEARCH.md ("Adding a key").` };
   try {
-    const { model, maxOutputTokens } = modelFromConfig(cfg, undefined, keysText);
-    const r = await runAgent({
-      model,
-      question,
-      store,
-      limits: maxOutputTokens ? { maxOutputTokens } : undefined,
-    });
+    const r = await ask(question);
     return {
       answer: answerMd(r.answer),
       note:
@@ -82,31 +61,30 @@ async function answer(
           : `Plain search fallback: ${r.note}`,
     };
   } catch (e) {
-    if (e instanceof NoKeyError) return { error: e.message };
     return { error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+/** The question of a request body: at most 1000 characters, empty when there is none. */
+function questionIn(body: string): string {
+  try {
+    return String(JSON.parse(body).question ?? "").slice(0, 1000);
+  } catch {
+    return "";
   }
 }
 
 createServer(async (req, res) => {
   if (req.method === "GET" && (req.url === "/" || req.url === "/index.html")) {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(PAGE);
-    return;
-  }
-  if (req.method === "POST" && req.url === "/api/ask") {
+  } else if (req.method === "POST" && req.url === "/api/ask") {
     let body = "";
     for await (const c of req) {
       body += c;
       if (body.length > 20_000) break;
     }
-    let question = "";
-    try {
-      question = String(JSON.parse(body).question ?? "").slice(0, 1000);
-    } catch {
-      // handled below
-    }
+    const question = questionIn(body);
     const out = question ? await answer(question) : { error: "Empty question." };
     res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(out));
-    return;
-  }
-  res.writeHead(404).end("not found");
+  } else res.writeHead(404).end("not found");
 }).listen(port, "127.0.0.1", () => console.log(`Grants search on http://localhost:${port}`));

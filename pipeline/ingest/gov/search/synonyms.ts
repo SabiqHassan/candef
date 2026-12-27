@@ -9,7 +9,6 @@
  * (docs/reports/grant-search-trials-2026-10-16.md).
  */
 export interface Topic {
-  label: string;
   /** Words in a free-text query that select this topic. */
   triggers: string[];
   terms: string[];
@@ -20,7 +19,6 @@ export interface Topic {
 
 export const TOPICS: Record<string, Topic> = {
   drones: {
-    label: "Drones and uncrewed aircraft",
     triggers: ["drone*", "uav*", "uas", "rpas", "uncrewed", "unmanned"],
     terms: [
       "drone*",
@@ -46,7 +44,6 @@ export const TOPICS: Record<string, Topic> = {
     exclude: ["drone bee*", "drone brood"],
   },
   counter_drone: {
-    label: "Counter-drone, detection and radar",
     triggers: ["counter-drone", "counter drone", "counter-uas", "c-uas", "anti-drone", "detection"],
     terms: [
       "counter-drone*",
@@ -68,7 +65,6 @@ export const TOPICS: Record<string, Topic> = {
     exclude: ["weather radar", "ground penetrating radar", "ground-penetrating radar"],
   },
   space: {
-    label: "Small satellites, launch and Earth observation",
     triggers: ["satellite*", "space", "launch", "earth observation", "orbit*", "smallsat*"],
     terms: [
       "satellite*",
@@ -97,7 +93,6 @@ export const TOPICS: Record<string, Topic> = {
     exclude: ["office space", "space heating", "outer space law"],
   },
   quantum_nav: {
-    label: "Quantum sensing and GPS-denied navigation",
     triggers: ["quantum", "gps-denied", "gnss", "navigation", "pnt"],
     terms: [
       "quantum sens*",
@@ -121,7 +116,6 @@ export const TOPICS: Record<string, Topic> = {
     weak: ["magnetometer*"],
   },
   secure_comms: {
-    label: "Post-quantum, encryption and secure communications",
     triggers: ["post-quantum", "encryption", "secure comm*", "cyber*", "cryptograph*"],
     terms: [
       "post-quantum",
@@ -142,7 +136,6 @@ export const TOPICS: Record<string, Topic> = {
     ],
   },
   maritime_autonomy: {
-    label: "Undersea and maritime autonomy",
     triggers: ["undersea", "underwater", "maritime", "subsea", "naval", "sonar"],
     terms: [
       "autonomous underwater",
@@ -169,7 +162,6 @@ export const TOPICS: Record<string, Topic> = {
     weak: ["underwater", "subsea"],
   },
   arctic: {
-    label: "Arctic and northern defence technology",
     triggers: ["arctic", "northern", "polar", "north"],
     terms: [
       "arctic sovereignty",
@@ -185,7 +177,6 @@ export const TOPICS: Record<string, Topic> = {
     weak: ["arctic"],
   },
   defence_readiness: {
-    label: "Civilian firms entering defence (defence readiness)",
     triggers: ["defence", "defense", "military", "readiness", "dnd"],
     terms: [
       "defence readiness",
@@ -211,7 +202,6 @@ export const TOPICS: Record<string, Topic> = {
     weak: ["defence", "defense", "military", "defence-related"],
   },
   diana: {
-    label: "NATO DIANA and allied defence innovation",
     triggers: ["diana", "nato", "ideas"],
     terms: [
       "fcia-diana",

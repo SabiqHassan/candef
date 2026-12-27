@@ -26,6 +26,21 @@ describe("fold and parseQuery", () => {
 describe("company search", () => {
   const companies = ix.companies;
 
+  it("finds companies by the full name of their province", () => {
+    const inOntario = companies.filter((c) => c.hq.value?.province === "ON");
+    expect(inOntario.length).toBeGreaterThan(0);
+    const found = new Set(search("Ontario"));
+    for (const c of inOntario) expect(found.has(c)).toBe(true);
+    expect(search("Québec")).toEqual(search("quebec"));
+  });
+
+  it("a city with an apostrophe is found with and without it", () => {
+    const base = companies.find((c) => c.hq.value)!;
+    const o = { ...base, hq: { ...base.hq, value: { ...base.hq.value!, city: "St. John's" } } };
+    for (const q of ["st johns", "St. John's", "st john"])
+      expect(scoreOrg(o as OrgView, parseQuery(q)), q).toBeGreaterThan(0);
+  });
+
   it("an empty search returns everyone, in name order", () => {
     expect(search("")).toEqual(companies);
     expect(search("   ")).toEqual(companies);

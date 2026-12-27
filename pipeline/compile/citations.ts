@@ -10,19 +10,18 @@
  * generic), and a locator that is only a related link never stands alone. It cannot check that the
  * source's text really supports the claim; that is the owner's review, helped by the exact locator.
  */
+import { dedupe } from "../../src/domain/claims";
 import type { Evidence } from "../../src/domain/schema/corpus";
 import type { Citation, Snapshot } from "../../src/domain/schema/snapshot";
 
 export function toCitations(evidence: Evidence[]): Citation[] {
-  const seen = new Set<string>();
-  const out: Citation[] = [];
-  for (const e of evidence) {
-    const key = `${e.sourceId}\u0000${e.locator}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push({ sourceId: e.sourceId, locator: e.locator, quality: e.locatorQuality });
-  }
-  return out;
+  return dedupe(
+    evidence.map(({ sourceId, locator, locatorQuality: quality }) => ({
+      sourceId,
+      locator,
+      quality,
+    })),
+  );
 }
 
 /** Locators that name nothing. A locator must say where in the source the claim is. */
@@ -34,43 +33,33 @@ export function isSpecificLocator(locator: string): boolean {
   return t.length >= 2 && !GENERIC_LOCATOR.test(t);
 }
 
-export interface CitationFailure {
-  claim: string;
-  problem: string;
-}
-
 /** Every published claim container must carry usable citations. Returns one failure per problem. */
 export function auditCitations(
   snap: Pick<Snapshot, "assertions" | "rounds" | "agreements" | "acquisitions" | "sources">,
-): CitationFailure[] {
-  const failures: CitationFailure[] = [];
-  const check = (claim: string, citations: Citation[], opts: { required?: boolean } = {}) => {
+): { claim: string; problem: string }[] {
+  const failures: { claim: string; problem: string }[] = [];
+  const check = (claim: string, citations: Citation[]) => {
+    const fail = (problem: string) => failures.push({ claim, problem });
     if (citations.length === 0) {
-      if (opts.required !== false) failures.push({ claim, problem: "no citation" });
+      fail("no citation");
       return;
     }
-    for (const c of citations) {
-      const s = snap.sources[c.sourceId];
-      if (!s) failures.push({ claim, problem: `cites unknown source ${c.sourceId}` });
-      else {
-        if (!s.url.trim()) failures.push({ claim, problem: `source ${c.sourceId} has no URL` });
-        if (!s.title.trim() || !s.publisher.trim())
-          failures.push({ claim, problem: `source ${c.sourceId} lacks a title or publisher` });
-      }
-      if (!isSpecificLocator(c.locator))
-        failures.push({
-          claim,
-          problem: `locator "${c.locator}" does not say where in ${c.sourceId} the claim is`,
-        });
+    for (const { sourceId, locator } of citations) {
+      const s = snap.sources[sourceId];
+      if (!s) fail(`cites unknown source ${sourceId}`);
+      if (s && !s.url.trim()) fail(`source ${sourceId} has no URL`);
+      if (s && (!s.title.trim() || !s.publisher.trim()))
+        fail(`source ${sourceId} lacks a title or publisher`);
+      if (!isSpecificLocator(locator))
+        fail(`locator "${locator}" does not say where in ${sourceId} the claim is`);
     }
     if (citations.every((c) => c.quality === "related_link"))
-      failures.push({ claim, problem: "only related-link evidence (never sufficient alone)" });
+      fail("only related-link evidence (never sufficient alone)");
   };
 
-  for (const a of Object.values(snap.assertions)) {
-    // Superseded values are history, shown with their own evidence; they still need citations.
+  // Superseded values are history, shown with their own evidence; they still need citations.
+  for (const a of Object.values(snap.assertions))
     check(`assertion ${a.id} (${a.label})`, a.evidence);
-  }
   for (const r of snap.rounds) {
     if (r.verification !== "verified") continue;
     check(`round ${r.id}`, r.citations);
@@ -81,9 +70,8 @@ export function auditCitations(
   for (const g of snap.agreements) {
     check(`agreement ${g.id}`, g.citations);
     for (const v of g.valueStatements) check(`agreement ${g.id} value statement`, v.citations);
-    g.rows.forEach((row) => {
+    for (const row of g.rows)
       if (row.citation) check(`agreement ${g.id} row ${row.reportingPeriod}`, [row.citation]);
-    });
   }
   for (const q of snap.acquisitions) check(`acquisition ${q.id}`, q.citations);
   return failures;

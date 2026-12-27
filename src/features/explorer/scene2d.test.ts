@@ -23,14 +23,14 @@ import { estimateTextWidth } from "../../graph/engine2d/textWidth";
 const { corpus } = generateStressCorpus({ companies: 500, seed: 21 });
 const snap = compile(corpus, { today: "2026-10-13" }).snapshot!;
 const ix = indexSnapshot(snap);
-const prepared = prepare2D(ix);
-const { layout, input } = prepared;
+const input = layoutInputFromSnapshot(snap);
+const layout = prepare2D(ix);
 
 describe("2D scene carries exactly the 3D scene's information", () => {
   for (const lens of LENS_IDS) {
     it(`${lens}: same nodes, labels, kinds, weights and relationships; only positions change`, () => {
       const scene = buildLensScene(ix, lens);
-      const flat = sceneFor2D(scene, prepared);
+      const flat = sceneFor2D(scene, layout);
       expect(flat.ids).toEqual(scene.ids);
       expect(flat.edges).toBe(scene.edges);
       expect(flat.data.edges).toBe(scene.data.edges);
@@ -83,7 +83,7 @@ describe("2D layout", () => {
     const many = Array.from({ length: 1000 }, (_, k) => ({
       id: `inst_${String(k).padStart(4, "0")}`,
       name: `Fictional Capital Partners ${k}`,
-      related: new Map([[companies[k % companies.length]!.id, 1]]),
+      related: new Set([companies[k % companies.length]!.id]),
     }));
     const started = performance.now();
     const big = computeLayout2D({
@@ -96,8 +96,8 @@ describe("2D layout", () => {
   });
 
   it("keeps every company at one position in every lens (D-07)", () => {
-    const capital = sceneFor2D(buildLensScene(ix, "capital"), prepared);
-    const contracts = sceneFor2D(buildLensScene(ix, "contracts"), prepared);
+    const capital = sceneFor2D(buildLensScene(ix, "capital"), layout);
+    const contracts = sceneFor2D(buildLensScene(ix, "contracts"), layout);
     for (const c of ix.companies) {
       const i = capital.indexOf.get(c.id)!;
       const j = contracts.indexOf.get(c.id)!;
@@ -138,7 +138,7 @@ describe("2D layout", () => {
 
   it("places companies inside their own sector, and sectors apart from each other", () => {
     for (const c of input.companies) {
-      const s = layout.sectors[layout.sectorOf.get(c.id)!]!;
+      const s = layout.sectors[layout.membership.get(c.id)![0]]!;
       expect(s.id).toBe(c.sectorId);
       const [x, y] = layout.positions.get(c.id)!;
       expect(Math.hypot(x - s.x, y - s.y)).toBeLessThanOrEqual(s.r);
@@ -175,8 +175,8 @@ describe("2D layout", () => {
   });
 
   it("gives the hub a caption only in lenses that use it", () => {
-    expect(mapContext(prepared, "industry").hubLabel).toBeNull();
-    expect(mapContext(prepared, "capital").hubLabel).not.toBeNull();
+    expect(mapContext(layout, "industry").hubLabel).toBeNull();
+    expect(mapContext(layout, "capital").hubLabel).not.toBeNull();
   });
 });
 

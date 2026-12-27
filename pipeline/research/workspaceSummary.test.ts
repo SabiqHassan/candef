@@ -1,10 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { corpus, fact, grantAgreement, grantRow, round } from "./tiers/fixture.test-helpers";
+import { ownerRecords } from "./records";
+import { corpus, fact, grantAgreement, grantRow, round } from "./check/fixture.test-helpers";
 import { summaryOf } from "./workspaceSummary";
 
 const c = corpus();
 const name = (id: string) => c.organizations.find((o) => o.id === id)?.name ?? id;
-const sentence = (kind: string, id: string, corp = c) => summaryOf({ id, kind }, corp, name);
+const sentence = (kind: string, id: string, corp = c) =>
+  summaryOf(
+    ownerRecords(corp).find((r) => r.kind === kind && r.record.id === id)!,
+    corp,
+    name,
+  );
 
 describe("workspace 'You are verifying' sentences", () => {
   it("states each fact type in plain words", () => {
@@ -52,11 +58,7 @@ describe("workspace 'You are verifying' sentences", () => {
 
   it("never prints the word undefined", () => {
     const odd = fact("a9", "description", { weird: true }, "src_fict_reg");
-    const out = sentence("assertion", "a9", { ...c, assertions: [odd] }) ?? "";
+    const out = sentence("assertion", "a9", { ...c, assertions: [odd] });
     expect(out).not.toMatch(/undefined/);
-  });
-
-  it("returns null for a record that is not in the corpus", () => {
-    expect(sentence("assertion", "missing")).toBeNull();
   });
 });

@@ -6,11 +6,11 @@ import { describe, expect, it } from "vitest";
 import { buildIndex } from "../leadIndex";
 import { answerMd, cardMd } from "./card";
 import { main as cli } from "./cli";
-import { company, fixtures, line, store } from "./fixtures";
+import { company, fixtures, line, store, storeOf } from "./fixtures";
 import { checkAnswerCitations, getCompany, LeadStore, searchLeads } from "./index";
-import { Answer, Claim, LEAD_LABEL, SearchQuery } from "./schema";
-import { runTool, toolDefs } from "./tools";
-import { defaultWebProvider, webLookup } from "./web";
+import { SearchQuery } from "../../../../../src/domain/leads/query";
+import { Answer, Claim, LEAD_LABEL } from "./schema";
+import { runTool, toolDefs, webLookup } from "./tools";
 
 const keys = (r: { cards: { key: string }[] }) => r.cards.map((c) => c.key);
 
@@ -194,12 +194,8 @@ describe("getCompany and web lookup", () => {
     expect(await getCompany(store(), "missing")).toBeNull();
   });
   it("web lookup answers not_researched without a provider and not_configured with a key slot", async () => {
-    expect((await webLookup("X", "founded?", defaultWebProvider({}))).state).toBe("not_researched");
-    const withKey = await webLookup(
-      "X",
-      "founded?",
-      defaultWebProvider({ CANDEF_WEBSEARCH_API_KEY: "secret-value-123" }),
-    );
+    expect(webLookup({}).state).toBe("not_researched");
+    const withKey = webLookup({ CANDEF_WEBSEARCH_API_KEY: "secret-value-123" });
     expect(withKey.state).toBe("not_configured");
     expect(JSON.stringify(withKey)).not.toContain("secret-value-123");
   });
@@ -217,17 +213,14 @@ describe("tools", () => {
   });
   it("runs a search tool call, caps the limit, and turns bad arguments into an error result", async () => {
     const s = store();
-    const ok = await runTool({ store: s, maxSearchLimit: 2 }, "search_leads", {
-      tiers: ["A", "B", "D"],
-      limit: 50,
-    });
+    const ok = await runTool(s, "search_leads", { tiers: ["A", "B", "D"], limit: 50 }, 2);
     expect(ok.ok).toBe(true);
     expect((ok as { result: { cards: unknown[] } }).result.cards).toHaveLength(2);
-    const bad = await runTool({ store: s }, "search_leads", { tags: ["not_a_tag"] });
+    const bad = await runTool(s, "search_leads", { tags: ["not_a_tag"] }, 15);
     expect(bad.ok).toBe(false);
-    expect((await runTool({ store: s }, "get_company", {})).ok).toBe(false);
-    expect((await runTool({ store: s }, "nope", {})).ok).toBe(false);
-    expect((await runTool({ store: s }, "web_lookup", { name: "X", question: "q" })).ok).toBe(true);
+    expect((await runTool(s, "get_company", {}, 15)).ok).toBe(false);
+    expect((await runTool(s, "nope", {}, 15)).ok).toBe(false);
+    expect((await runTool(s, "web_lookup", { name: "X", question: "q" }, 15)).ok).toBe(true);
   });
 });
 
@@ -293,15 +286,8 @@ describe("CLI over a built index", () => {
     expect(await cli(["get", "k-no", "--json"], root, out)).toBe(0);
     expect(JSON.parse(lines.join("\n")).lines).toHaveLength(1);
 
-    const card = (
-      await searchLeads(
-        new LeadStore({
-          indexDir: join(base, "index"),
-          profilesPath: join(base, "full", "profiles.jsonl"),
-        }),
-        { text: "robot", tiers: ["A", "B", "D"] },
-      )
-    ).cards[0]!;
+    const card = (await searchLeads(new LeadStore(root), { text: "robot", tiers: ["A", "B", "D"] }))
+      .cards[0]!;
     const ans = {
       question: "q",
       summary: "s",
@@ -374,7 +360,7 @@ describe("programme and tag on the same grant row", () => {
         ref: "G-32#0",
       }),
     ]);
-    const s = LeadStore.fromDocs([mixed, same]);
+    const s = storeOf([mixed, same]);
     const r = await searchLeads(s, {
       tags: ["cyber"],
       programmes: ["IRAP"],

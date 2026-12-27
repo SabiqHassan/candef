@@ -8,21 +8,22 @@
 import { z } from "zod";
 import { isHttpUrl } from "../url";
 
-export const PartialDate = z
+const PartialDate = z
   .string()
-  .regex(/^\d{4}(-\d{2}(-\d{2})?)?$/, "PartialDate must be YYYY, YYYY-MM or YYYY-MM-DD");
-export type PartialDate = z.infer<typeof PartialDate>;
+  .regex(
+    /^\d{4}(-(0[1-9]|1[0-2])(-(0[1-9]|[12]\d|3[01]))?)?$/,
+    "PartialDate must be YYYY, YYYY-MM or YYYY-MM-DD",
+  );
 
-export const Epistemic = z.enum([
+const Epistemic = z.enum([
   "sourced_fact",
   "analyst_interpretation",
   "model_classification",
   "estimate",
   "demo",
 ]);
-export type Epistemic = z.infer<typeof Epistemic>;
 
-export const Verification = z.enum([
+const Verification = z.enum([
   "proposed",
   "verified",
   "rejected",
@@ -30,13 +31,12 @@ export const Verification = z.enum([
   "superseded",
   "retracted",
 ]);
-export type Verification = z.infer<typeof Verification>;
 
 export const Tier = z.enum(["T1", "T2", "T3", "T4"]);
 
 /** Per-source rights (D-15). `unknown` is treated as denied everywhere. */
-export const Permission = z.enum(["allowed", "denied", "unknown"]);
-export const SourcePermissions = z.object({
+const Permission = z.enum(["allowed", "denied", "unknown"]);
+const SourcePermissions = z.object({
   capture: Permission.default("unknown"),
   retainInternal: Permission.default("unknown"),
   quoteInternal: Permission.default("unknown"),
@@ -55,7 +55,6 @@ export const SourcePermissions = z.object({
   basis: z.string().nullable().default(null),
   termsReviewedAt: z.string().nullable().default(null),
 });
-export type SourcePermissions = z.infer<typeof SourcePermissions>;
 
 /** An immutable retrieval of a source, stored in research-cache/ (never in Git) (D-15, F-39). */
 export const Capture = z.object({
@@ -75,15 +74,9 @@ export type Capture = z.infer<typeof Capture>;
 /**
  * Hashes of a retrieval whose bytes were NOT kept (D-15 "hashes only"): used when the source's terms
  * do not allow keeping a copy. Detects later changes; is not a capture and never satisfies a rule
- * that needs a saved copy (VERIFICATION_TIERS.md T2-b).
+ * that needs a saved copy (docs/VERIFICATION.md, check 2).
  */
-export const Fingerprint = z.object({
-  id: z.string(),
-  retrievedAt: z.string(),
-  httpStatus: z.number().int().nullable().default(null),
-  rawSha256: z.string(),
-  textSha256: z.string().nullable(),
-});
+export const Fingerprint = Capture.omit({ method: true, path: true });
 export type Fingerprint = z.infer<typeof Fingerprint>;
 
 export const Source = z.object({
@@ -146,9 +139,9 @@ export const ReviewBasis = z.object({
     /** Passed the verification policy's checks (P-60); the owner accepted the batch. */
     "policy_clearance",
   ]),
-  /** Rule set and version, e.g. "tiers@1". */
+  /** Rule set and version, e.g. "check@1" (older: "tiers@1", "clearance@1"). */
   rule: z.string(),
-  /** SHA-256 of the tiers file the batch was applied from; null for a one-off owner review. */
+  /** SHA-256 of the batch the approval was part of; null for a one-off owner review. */
   batch: z.string().nullable(),
 });
 export type ReviewBasis = z.infer<typeof ReviewBasis>;
@@ -195,7 +188,6 @@ export const OrgKind = z.enum([
   "corporate",
   "other",
 ]);
-export type OrgKind = z.infer<typeof OrgKind>;
 
 export const Organization = z.object({
   id: z.string(),
@@ -451,7 +443,6 @@ export const TaxonomyNode = z.object({
 export type TaxonomyNode = z.infer<typeof TaxonomyNode>;
 
 export const Program = z.object({ id: z.string(), funderId: z.string(), name: z.string() });
-export type Program = z.infer<typeof Program>;
 
 export const Corpus = z.object({
   schemaVersion: z.literal("0.3"),

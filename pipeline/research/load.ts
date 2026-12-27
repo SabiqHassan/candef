@@ -17,19 +17,11 @@
  *
  * Review blocks are passed through untouched; only `candef review` writes them.
  */
-import { createHash } from "node:crypto";
-import {
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
+import { hash } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, dirname, join, relative } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { parse } from "yaml";
 import type { ZodType } from "zod";
 import {
@@ -44,23 +36,20 @@ import {
   Source,
   TaxonomyNode,
 } from "../../src/domain/schema/corpus";
+import { writeFileAtomic } from "../atomic";
 import { canonicalJson } from "../compile/hash";
 
-export interface LoadIssue {
-  file: string;
-  path: string;
-  message: string;
-}
+type Path = (string | number)[];
 
 /** Where a canonical record was authored: file (relative to research/) and YAML path in it. */
 export interface Origin {
   file: string;
-  path: (string | number)[];
+  path: Path;
 }
 
 export interface LoadResult {
   corpus: Corpus | null;
-  issues: LoadIssue[];
+  issues: { file: string; path: string; message: string }[];
   files: number;
   /** Record ID → authored location (assertions, rounds, agreements, acquisitions, sources, orgs). */
   origins: Map<string, Origin>;
@@ -68,128 +57,78 @@ export interface LoadResult {
 
 type Obj = Record<string, unknown>;
 
+const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
+const hash16 = (s: string) => hash("sha256", s).slice(0, 16);
+
 /** Paths of fields present in `raw` but missing from the parsed `out` (dropped by Zod). */
-function unknownFields(raw: unknown, out: unknown, at = ""): string[] {
-  const join = (k: string | number) => (at ? `${at}.${k}` : String(k));
-  if (Array.isArray(raw) && Array.isArray(out) && raw.length === out.length)
-    return raw.flatMap((v, i) => unknownFields(v, out[i], join(i)));
+function unknownFields(raw: unknown, out: unknown, at: Path = []): Path[] {
+  if (Array.isArray(raw) && Array.isArray(out))
+    return raw.flatMap((v, i) => unknownFields(v, out[i], [...at, i]));
   if (!isObj(raw) || !isObj(out)) return [];
   return Object.keys(raw).flatMap((k) =>
-    k in out ? unknownFields(raw[k], out[k], join(k)) : [join(k)],
+    k in out ? unknownFields(raw[k], out[k], [...at, k]) : [[...at, k]],
   );
 }
-
-const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
-const hash16 = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 16);
 
 /**
  * Parsing YAML is ~99% of load time and linear in size (about 1 MB/s: 20 s for 6,900 files). Past
  * `CACHE_MIN_FILES` files a parse cache, keyed by file content and the YAML library version, makes
- * an unchanged corpus load in a fraction of that. Real research (about 100 files) and tests never
- * reach it, so they behave exactly as before.
+ * an unchanged corpus load in a fraction of that. Small corpora and most tests never reach it.
  *
- * The cache must be invisible: a cached document is only stored when it survives a JSON round trip
- * unchanged (`sameJson`: no -0, NaN, dates, undefined), failed parses are never stored, and the
- * loader never mutates a parsed document. `CANDEF_PARSE_CACHE=off` (or `parseCache: "off"`) turns it
- * off for debugging; the cache file is disposable and any problem reading it means a plain parse.
+ * The cache must be invisible: a parsed document is only stored when it survives a JSON round trip
+ * unchanged (no -0, NaN, dates, undefined), failed parses are never stored, and the loader never
+ * mutates a parsed document. `CANDEF_PARSE_CACHE=off` (or `parseCache: "off"`) turns it off for
+ * debugging; the cache file is disposable and any problem reading it means a plain parse.
  */
 const CACHE_MIN_FILES = 500;
 const CACHE_FORMAT = 1;
 const yamlVersion = (createRequire(import.meta.url)("yaml/package.json") as { version: string })
   .version;
 
-interface CacheEntry {
-  h: string;
-  doc: unknown;
-}
-
-/** Deep equality for JSON-shaped values; false where JSON would change the value. */
-function sameJson(a: unknown, b: unknown): boolean {
-  if (Array.isArray(a))
-    return Array.isArray(b) && a.length === b.length && a.every((v, i) => sameJson(v, b[i]));
-  if (isObj(a)) {
-    if (!isObj(b)) return false;
-    const ka = Object.keys(a);
-    return ka.length === Object.keys(b).length && ka.every((k) => k in b && sameJson(a[k], b[k]));
-  }
-  return Object.is(a, b);
-}
-
-const validEntry = (e: unknown): e is CacheEntry =>
-  isObj(e) && typeof e.h === "string" && "doc" in e;
-
 class ParseCache {
-  private entries = new Map<string, CacheEntry>();
-  private dirty = false;
+  private saved: Record<string, { h: string; doc: unknown } | undefined> = {};
+  /** What this run used: deleted files and failed parses drop out by themselves. */
+  private readonly used: typeof this.saved = {};
+  private parsedAny = false;
+
   constructor(private readonly file: string) {
     try {
-      const saved = JSON.parse(readFileSync(file, "utf8")) as {
-        format?: number;
-        yaml?: string;
-        entries?: Record<string, unknown>;
-      };
-      if (saved.format === CACHE_FORMAT && saved.yaml === yamlVersion && isObj(saved.entries))
-        for (const [k, e] of Object.entries(saved.entries))
-          if (validEntry(e)) this.entries.set(k, e);
+      const { format, yaml, entries } = JSON.parse(readFileSync(file, "utf8"));
+      if (format === CACHE_FORMAT && yaml === yamlVersion && isObj(entries))
+        this.saved = entries as typeof this.saved;
     } catch {
       // No cache yet, or unreadable: start empty.
     }
   }
-  get(rel: string, text: string): { hit: true; doc: unknown } | { hit: false; h: string } {
+
+  parse(rel: string, text: string): unknown {
     const h = hash16(text);
-    const e = this.entries.get(rel);
-    return e && e.h === h ? { hit: true, doc: e.doc } : { hit: false, h };
-  }
-  /** Stores a freshly parsed document, unless JSON could not reproduce it exactly. */
-  put(rel: string, h: string, doc: unknown) {
-    let copy: unknown;
-    try {
-      copy = JSON.parse(JSON.stringify(doc));
-    } catch {
-      this.entries.delete(rel);
-      return;
+    const hit = this.saved[rel];
+    if (hit?.h === h) {
+      this.used[rel] = hit;
+      return hit.doc;
     }
-    if (!sameJson(doc, copy)) {
-      this.entries.delete(rel);
-      return;
+    const doc = parseYaml(text);
+    if (isDeepStrictEqual(JSON.parse(JSON.stringify(doc)), doc)) {
+      this.used[rel] = { h, doc };
+      this.parsedAny = true;
     }
-    this.entries.set(rel, { h, doc: copy });
-    this.dirty = true;
+    return doc;
   }
-  /** A file that no longer parses must not leave an older, valid parse behind. */
-  drop(rel: string) {
-    if (this.entries.delete(rel)) this.dirty = true;
-  }
-  save(seen: Set<string>) {
-    let pruned = false;
-    for (const k of [...this.entries.keys()])
-      if (!seen.has(k)) {
-        this.entries.delete(k);
-        pruned = true;
-      }
-    if (!this.dirty && !pruned) return;
-    const tmp = `${this.file}.${process.pid}.tmp`;
+
+  save() {
+    if (!this.parsedAny && Object.keys(this.used).length === Object.keys(this.saved).length) return;
     try {
       mkdirSync(dirname(this.file), { recursive: true });
-      writeFileSync(
-        tmp,
-        JSON.stringify({
-          format: CACHE_FORMAT,
-          yaml: yamlVersion,
-          entries: Object.fromEntries(this.entries),
-        }),
-      );
-      renameSync(tmp, this.file);
+      const cache = { format: CACHE_FORMAT, yaml: yamlVersion, entries: this.used };
+      writeFileAtomic(this.file, JSON.stringify(cache));
     } catch {
       // A cache that cannot be written only costs time.
-      try {
-        rmSync(tmp, { force: true });
-      } catch {
-        // Nothing more to do.
-      }
     }
   }
 }
+
+const parseYaml = (text: string): unknown => parse(text, { uniqueKeys: true });
 
 const MONEY_KEYS = new Set(["amount", "originalValue", "amendmentValue", "totalValue"]);
 
@@ -197,91 +136,120 @@ const MONEY_KEYS = new Set(["amount", "originalValue", "amendmentValue", "totalV
 function coerceMoney(v: unknown): unknown {
   if (Array.isArray(v)) return v.map(coerceMoney);
   if (!isObj(v)) return v;
-  const out: Obj = {};
-  for (const [k, val] of Object.entries(v))
-    out[k] =
-      MONEY_KEYS.has(k) && typeof val === "number" && Number.isFinite(val)
-        ? String(val)
-        : coerceMoney(val);
-  return out;
+  return Object.fromEntries(
+    Object.entries(v).map(([k, val]) => [
+      k,
+      MONEY_KEYS.has(k) && Number.isFinite(val) ? String(val) : coerceMoney(val),
+    ]),
+  );
 }
 
-export class ResearchLoader {
-  readonly issues: LoadIssue[] = [];
-  readonly origins = new Map<string, Origin>();
-  private file = "";
-  private cache: ParseCache | null = null;
-  private readonly seen = new Set<string>();
+/** The fields a record keeps as written: `src` and `subject` are shorthand, expanded separately. */
+function strip({ src: _src, subject: _subject, ...rest }: Obj): Obj {
+  return rest;
+}
 
-  private origin(id: string, path: (string | number)[]) {
-    this.origins.set(id, { file: this.file, path });
-  }
+/**
+ * A child record (disclosure, participation) inherits authorship, state and sources from its
+ * round, but NEVER its review: approvals are hash-bound to exactly one record.
+ */
+function inherit(parent: Obj, child: Obj): Obj {
+  return {
+    createdBy: child.createdBy ?? parent.createdBy,
+    verification: child.verification ?? parent.verification,
+    epistemic: child.epistemic ?? parent.epistemic,
+    src: child.src ?? (child.evidence === undefined ? parent.src : undefined),
+    evidence: child.evidence,
+    review: child.review,
+  };
+}
+
+class ResearchLoader {
+  private readonly issues: LoadResult["issues"] = [];
+  private readonly origins = new Map<string, Origin>();
+  private file = "";
+  private files = 0;
+  private cache: ParseCache | undefined;
+  private readonly corpus: Corpus = {
+    schemaVersion: "0.3",
+    isDemo: false,
+    taxonomy: [],
+    sources: [],
+    organizations: [],
+    assertions: [],
+    rounds: [],
+    agreements: [],
+    acquisitions: [],
+    programs: [],
+    research: [],
+  };
 
   constructor(
     private readonly root: string,
-    private readonly options: { parseCache?: "auto" | "off" } = {},
+    private readonly parseCache = process.env.CANDEF_PARSE_CACHE,
   ) {}
 
-  private issue(path: string, message: string) {
-    this.issues.push({ file: this.file, path, message });
+  private issue(path: Path, message: string) {
+    this.issues.push({ file: this.file, path: path.join("."), message });
   }
 
   private readYaml(abs: string): unknown {
+    this.files++;
     this.file = relative(this.root, abs).replace(/\\/g, "/");
     try {
       const text = readFileSync(abs, "utf8");
-      if (!this.cache) return parse(text, { uniqueKeys: true });
-      this.seen.add(this.file);
-      const found = this.cache.get(this.file, text);
-      if (found.hit) return found.doc;
-      const doc = parse(text, { uniqueKeys: true });
-      this.cache.put(this.file, found.h, doc);
-      return doc;
+      return this.cache ? this.cache.parse(this.file, text) : parseYaml(text);
     } catch (e) {
-      this.cache?.drop(this.file);
-      this.issue("", `YAML parse error: ${(e as Error).message.split("\n")[0]}`);
+      this.issue([], `YAML parse error: ${(e as Error).message.split("\n")[0]}`);
       return undefined;
     }
   }
 
-  /**
-   * Parses with Zod; reports every issue with its path inside the file. Zod drops fields it does
-   * not know, so a misspelt field (`verifcation:`) would vanish silently: any field present in the
-   * input but absent from the parsed record is reported as unknown, and the record is rejected.
-   */
-  private check<T>(schema: ZodType<T>, value: unknown, path: string, scanUnknown = true): T | null {
-    const r = schema.safeParse(value);
-    if (r.success) {
-      const unknown = scanUnknown ? unknownFields(value, r.data) : [];
-      for (const field of unknown)
-        this.issue([path, field].filter(Boolean).join("."), "unknown field (misspelt?)");
-      return unknown.length ? null : r.data;
-    }
-    for (const i of r.error.issues)
-      this.issue([path, ...i.path.map(String)].filter(Boolean).join("."), i.message);
+  /** A file that must hold one mapping. */
+  private readMapping(abs: string, what: string): Obj | null {
+    const doc = this.readYaml(abs);
+    if (isObj(doc)) return doc;
+    if (doc !== undefined) this.issue([], `${what} file must be a mapping`);
     return null;
   }
 
+  /**
+   * Parses one record with Zod, reports every issue with its path inside the file, and files the
+   * record in its corpus list. Zod drops fields it does not know, so a misspelt field
+   * (`verifcation:`) would vanish silently: any field present in the input but absent from the
+   * parsed record is reported as unknown, and the record is rejected.
+   */
+  private add<T extends { id: string }>(
+    schema: ZodType<T>,
+    list: T[],
+    value: unknown,
+    path: Path,
+  ): T | null {
+    const r = schema.safeParse(value);
+    const problems = r.success
+      ? unknownFields(value, r.data).map((p) => ({ path: p, message: "unknown field (misspelt?)" }))
+      : r.error.issues.map((i) => ({ path: i.path.map(String), message: i.message }));
+    for (const p of problems) this.issue([...path, ...p.path], p.message);
+    if (!r.success || problems.length) return null;
+    list.push(r.data);
+    this.origins.set(r.data.id, { file: this.file, path });
+    return r.data;
+  }
+
   /** `src` shorthand → Evidence[]; keeps an explicit `evidence` array. */
-  private evidence(rec: Obj, path: string): unknown[] {
-    if (Array.isArray(rec.evidence) && rec.src === undefined) return rec.evidence;
-    if (rec.src === undefined) return [];
+  private evidence(rec: Obj, path: Path): unknown[] {
+    if (rec.src === undefined) return Array.isArray(rec.evidence) ? rec.evidence : [];
     if (!Array.isArray(rec.src)) {
-      this.issue(`${path}.src`, "src must be a list");
+      this.issue([...path, "src"], "src must be a list");
       return [];
     }
-    return rec.src.map((s, i) => {
+    return rec.src.map((s: unknown, i) => {
       if (typeof s === "string") {
         const at = s.indexOf("#");
-        if (at <= 0) this.issue(`${path}.src.${i}`, `"${s}" needs the form sourceId#locator`);
+        if (at <= 0) this.issue([...path, "src", i], `"${s}" needs the form sourceId#locator`);
         // `sourceId@captureId#locator` binds the evidence to the capture it was read in.
-        const head = at > 0 ? s.slice(0, at) : s;
-        const [sourceId, captureId] = head.split("@");
-        return {
-          sourceId,
-          locator: at > 0 ? s.slice(at + 1) : "",
-          ...(captureId ? { captureId } : {}),
-        };
+        const [sourceId, captureId] = s.slice(0, Math.max(at, 0)).split("@");
+        return { sourceId, locator: s.slice(at + 1), ...(captureId ? { captureId } : {}) };
       }
       if (isObj(s))
         return {
@@ -290,13 +258,13 @@ export class ResearchLoader {
           locatorQuality: s.quality,
           ...(s.capture ? { captureId: s.capture } : {}),
         };
-      this.issue(`${path}.src.${i}`, "src entries are 'sourceId#locator' strings or objects");
+      this.issue([...path, "src", i], "src entries are 'sourceId#locator' strings or objects");
       return { sourceId: "", locator: "" };
     });
   }
 
   /** Provenance envelope: record fields override file defaults; verification defaults to proposed. */
-  private provenance(rec: Obj, defaults: Obj, path: string): Obj {
+  private provenance(rec: Obj, defaults: Obj, path: Path) {
     const createdBy = rec.createdBy ?? defaults.createdBy;
     if (createdBy === undefined)
       this.issue(path, "createdBy is required (set it in `defaults` or on the record)");
@@ -309,228 +277,126 @@ export class ResearchLoader {
     };
   }
 
-  private strip(rec: Obj): Obj {
-    const { src: _src, subject: _subject, ...rest } = rec;
-    void _src;
-    void _subject;
-    return rest;
-  }
-
-  /**
-   * A child record (disclosure, participation) inherits authorship, state and sources from its
-   * round, but NEVER its review: approvals are hash-bound to exactly one record.
-   */
-  private inherit(parent: Obj, child: Obj): Obj {
-    return {
-      createdBy: child.createdBy ?? parent.createdBy,
-      verification: child.verification ?? parent.verification,
-      epistemic: child.epistemic ?? parent.epistemic,
-      src: child.src ?? (child.evidence === undefined ? parent.src : undefined),
-      evidence: child.evidence,
-      review: child.review,
-    };
-  }
-
   private list(doc: Obj, key: string): Obj[] {
-    const v = doc[key];
-    if (v === undefined || v === null) return [];
+    const v = doc[key] ?? [];
     if (!Array.isArray(v)) {
-      this.issue(key, "must be a list");
+      this.issue([key], "must be a list");
       return [];
     }
-    return v.filter((x, i) =>
-      isObj(x) ? true : (this.issue(`${key}.${i}`, "must be a mapping"), false),
-    );
+    return v.filter((x, i) => {
+      if (!isObj(x)) this.issue([key, i], "must be a mapping");
+      return isObj(x);
+    });
   }
 
   load(): LoadResult {
-    const corpus: Corpus = {
-      schemaVersion: "0.3",
-      isDemo: false,
-      taxonomy: [],
-      sources: [],
-      organizations: [],
-      assertions: [],
-      rounds: [],
-      agreements: [],
-      acquisitions: [],
-      programs: [],
-      research: [],
-    };
-    let files = 0;
-    if (!existsSync(this.root)) {
-      this.issues.push({
-        file: "",
-        path: "",
-        message: `research directory not found: ${this.root}`,
-      });
-      return { corpus: null, issues: this.issues, files, origins: this.origins };
-    }
-
-    const sourceFiles = yamlFiles(join(this.root, "sources"));
-    const orgFiles = yamlFiles(join(this.root, "orgs"));
-    const cacheOff = (this.options.parseCache ?? process.env.CANDEF_PARSE_CACHE) === "off";
-    if (!cacheOff && sourceFiles.length + orgFiles.length >= CACHE_MIN_FILES)
+    const { corpus, root } = this;
+    if (!existsSync(root)) this.issue([], `research directory not found: ${root}`);
+    const sourceFiles = yamlFiles(join(root, "sources"));
+    const orgFiles = yamlFiles(join(root, "orgs"));
+    if (this.parseCache !== "off" && sourceFiles.length + orgFiles.length >= CACHE_MIN_FILES)
       this.cache = new ParseCache(
-        join(dirname(this.root), "research-cache", "yaml-parse", `${hash16(this.root)}.json`),
+        join(dirname(root), "research-cache", "yaml-parse", `${hash16(root)}.json`),
       );
 
-    for (const [name, key, schema] of [
-      ["taxonomy.yaml", "taxonomy", TaxonomyNode],
-      ["programs.yaml", "programs", Program],
-    ] as const) {
-      const abs = join(this.root, name);
-      if (!existsSync(abs)) continue;
-      files++;
-      const doc = this.readYaml(abs);
-      if (doc === undefined || doc === null) continue;
-      if (!Array.isArray(doc)) {
-        this.issue("", "must be a list");
-        continue;
-      }
-      doc.forEach((item, i) => {
-        const parsed = this.check(schema as ZodType<unknown>, item, String(i));
-        if (parsed) (corpus[key] as unknown[]).push(parsed);
-      });
-    }
-
+    this.loadList("taxonomy.yaml", TaxonomyNode, corpus.taxonomy);
+    this.loadList("programs.yaml", Program, corpus.programs);
     for (const abs of sourceFiles) {
-      files++;
-      const doc = this.readYaml(abs);
-      if (!isObj(doc)) {
-        if (doc !== undefined) this.issue("", "a source file must be a mapping");
-        continue;
-      }
-      const parsed = this.check(Source, { id: basename(abs, ".yaml"), ...doc }, "");
-      if (parsed) {
-        corpus.sources.push(parsed);
-        this.origin(parsed.id, []);
-      }
+      const doc = this.readMapping(abs, "a source");
+      if (doc) this.add(Source, corpus.sources, { id: basename(abs, ".yaml"), ...doc }, []);
     }
-
     for (const abs of orgFiles) {
-      files++;
-      const doc = this.readYaml(abs);
-      if (!isObj(doc)) {
-        if (doc !== undefined) this.issue("", "an organization file must be a mapping");
-        continue;
-      }
-      this.loadOrgFile(coerceMoney(doc) as Obj, corpus);
+      const doc = this.readMapping(abs, "an organization");
+      if (doc) this.loadOrg(coerceMoney(doc) as Obj);
     }
-
-    this.cache?.save(this.seen);
-    // Every record was already parsed and scanned one by one; the scan is not repeated here.
-    const whole = this.check(Corpus, corpus, "(corpus)", false);
+    this.cache?.save();
     return {
-      corpus: this.issues.length ? null : whole,
+      corpus: this.issues.length ? null : corpus,
       issues: this.issues,
-      files,
+      files: this.files,
       origins: this.origins,
     };
   }
 
-  private loadOrgFile(doc: Obj, corpus: Corpus) {
-    const org = this.check(Organization, { isDemo: false, ...(doc.org as Obj) }, "org");
+  private loadList<T extends { id: string }>(name: string, schema: ZodType<T>, list: T[]) {
+    const abs = join(this.root, name);
+    if (!existsSync(abs)) return;
+    const doc = this.readYaml(abs) ?? [];
+    if (Array.isArray(doc)) doc.forEach((item, i) => this.add(schema, list, item, [i]));
+    else this.issue([], "must be a list");
+  }
+
+  private loadOrg(doc: Obj) {
+    const { corpus } = this;
+    const org = this.add(
+      Organization,
+      corpus.organizations,
+      { isDemo: false, ...(doc.org as Obj) },
+      ["org"],
+    );
     if (!org) return;
-    corpus.organizations.push(org);
-    this.origin(org.id, ["org"]);
     const defaults = isObj(doc.defaults) ? doc.defaults : {};
 
     this.list(doc, "facts").forEach((f, i) => {
-      const path = `facts.${i}`;
-      const subjectId = (f.subject as string | undefined) ?? org.id;
-      const base = { ...this.strip(f), subjectId };
-      const prov = this.provenance(f, defaults, path);
-      const id =
-        (f.id as string | undefined) ??
-        `asr_${hash16(
-          canonicalJson({
-            subjectId,
-            predicate: f.predicate,
-            value: f.value ?? null,
-            sources: (prov.evidence as { sourceId: string }[]).map((e) => e.sourceId).sort(),
-          }),
-        )}`;
-      const parsed = this.check(Assertion, { ...base, ...prov, id }, path);
-      if (parsed) {
-        corpus.assertions.push(parsed);
-        this.origin(parsed.id, ["facts", i]);
-      }
+      const path = ["facts", i];
+      const subjectId = f.subject ?? org.id;
+      const provenance = this.provenance(f, defaults, path);
+      const content = {
+        subjectId,
+        predicate: f.predicate,
+        value: f.value ?? null,
+        sources: provenance.evidence.map((e) => (e as { sourceId: string }).sourceId).sort(),
+      };
+      const id = f.id ?? `asr_${hash16(canonicalJson(content))}`;
+      this.add(Assertion, corpus.assertions, { ...strip(f), subjectId, ...provenance, id }, path);
     });
 
     this.list(doc, "rounds").forEach((r, i) => {
-      const path = `rounds.${i}`;
-      const roundId = r.id as string | undefined;
-      if (!roundId) this.issue(path, "a round needs an explicit id (fin_…)");
-      const disclosures = (Array.isArray(r.disclosures) ? r.disclosures : []).map((d, j) =>
-        isObj(d)
-          ? {
-              ...this.strip(d),
-              id: d.id ?? `${roundId}_d${j + 1}`,
-              ...this.provenance(this.inherit(r, d), defaults, `${path}.disclosures.${j}`),
-            }
-          : d,
-      );
-      const participations = (Array.isArray(r.participations) ? r.participations : []).map(
-        (p, j) =>
-          isObj(p)
+      const path = ["rounds", i];
+      if (!r.id) this.issue(path, "a round needs an explicit id (fin_…)");
+      const children = (key: string, idOf: (child: Obj, j: number) => Obj) =>
+        (Array.isArray(r[key]) ? r[key] : []).map((child: unknown, j) =>
+          isObj(child)
             ? {
-                ...this.strip(p),
-                ...this.provenance(this.inherit(r, p), defaults, `${path}.participations.${j}`),
+                ...strip(child),
+                ...idOf(child, j),
+                ...this.provenance(inherit(r, child), defaults, [...path, key, j]),
               }
-            : p,
-      );
-      const parsed = this.check(
-        FinancingRound,
-        {
-          ...this.strip(r),
-          companyId: r.companyId ?? org.id,
-          ...this.provenance(r, defaults, path),
-          disclosures,
-          participations,
-        },
-        path,
-      );
-      if (parsed) {
-        corpus.rounds.push(parsed);
-        this.origin(parsed.id, ["rounds", i]);
-        parsed.disclosures.forEach((d, j) => this.origin(d.id, ["rounds", i, "disclosures", j]));
-      }
+            : child,
+        );
+      const disclosures = children("disclosures", (d, j) => ({ id: d.id ?? `${r.id}_d${j + 1}` }));
+      const participations = children("participations", () => ({}));
+      const provenance = this.provenance(r, defaults, path);
+      const round = { ...strip(r), companyId: r.companyId ?? org.id, ...provenance };
+      this.add(FinancingRound, corpus.rounds, { ...round, disclosures, participations }, path);
     });
 
-    for (const [key, schema, target] of [
-      ["agreements", Agreement, corpus.agreements],
-      ["acquisitions", Acquisition, corpus.acquisitions],
-    ] as const) {
+    const addExplicit = <T extends { id: string }>(key: string, schema: ZodType<T>, list: T[]) =>
       this.list(doc, key).forEach((a, i) => {
-        const path = `${key}.${i}`;
+        const path = [key, i];
         if (!a.id) this.issue(path, `an ${key.slice(0, -1)} needs an explicit id`);
-        const expanded: Obj = { ...this.strip(a), ...this.provenance(a, defaults, path) };
-        if (key === "agreements" && Array.isArray(a.valueStatements))
-          expanded.valueStatements = a.valueStatements.map((v, j) =>
+        const record: Obj = { ...strip(a), ...this.provenance(a, defaults, path) };
+        if (Array.isArray(a.valueStatements))
+          record.valueStatements = a.valueStatements.map((v: unknown, j) =>
             isObj(v)
-              ? { ...this.strip(v), evidence: this.evidence(v, `${path}.valueStatements.${j}`) }
+              ? { ...strip(v), evidence: this.evidence(v, [...path, "valueStatements", j]) }
               : v,
           );
-        const parsed = this.check(schema as ZodType<unknown>, expanded, path);
-        if (parsed) {
-          (target as unknown[]).push(parsed);
-          this.origin((parsed as { id: string }).id, [key, i]);
-        }
+        this.add(schema, list, record, path);
       });
-    }
+    addExplicit("agreements", Agreement, corpus.agreements);
+    addExplicit("acquisitions", Acquisition, corpus.acquisitions);
 
     this.list(doc, "research").forEach((r, i) => {
-      const subjectId = (r.subjectId as string | undefined) ?? org.id;
-      const id = (r.id as string | undefined) ?? `rsh_${hash16(`${subjectId}|${r.topic}|${r.at}`)}`;
-      const parsed = this.check(ResearchAttempt, { ...r, subjectId, id }, `research.${i}`);
-      if (parsed) corpus.research.push(parsed);
+      const subjectId = r.subjectId ?? org.id;
+      const id = r.id ?? `rsh_${hash16(`${subjectId}|${r.topic}|${r.at}`)}`;
+      this.add(ResearchAttempt, corpus.research, { ...r, subjectId, id }, ["research", i]);
     });
   }
 }
 
 function yamlFiles(dir: string): string[] {
-  if (!existsSync(dir) || !statSync(dir).isDirectory()) return [];
+  if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory()) return [];
   return readdirSync(dir)
     .filter((f) => f.endsWith(".yaml") && !f.startsWith("_"))
     .sort()
@@ -539,13 +405,13 @@ function yamlFiles(dir: string): string[] {
 
 export function loadResearchCorpus(
   root: string,
-  options?: { parseCache?: "auto" | "off" },
+  options: { parseCache?: "auto" | "off" } = {},
 ): LoadResult {
-  return new ResearchLoader(root, options).load();
+  return new ResearchLoader(root, options.parseCache).load();
 }
 
 /**
- * Publish and approval paths (build:research, apply-decisions, apply-tiers) never read the parse
+ * Publish and approval paths (build:research, apply-decisions) never read the parse
  * cache: an entry forged with the right content hash would otherwise be trusted (BACKLOG item 4).
  */
 export function loadResearchCorpusUncached(root: string): LoadResult {

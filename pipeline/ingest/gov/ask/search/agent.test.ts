@@ -2,30 +2,47 @@
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   anthropic,
-  FakeChatModel,
   fitResult,
   NoKeyError,
   openaiCompatible,
-  redact,
   runAgent,
   SearchProviders,
   type CompleteRequest,
-  type FetchLike,
+  type ChatModel,
+  type CompleteResult,
 } from "./agent";
 import { askCommand } from "./askCommand";
+import type { LeadCard } from "./card";
 import { store } from "./fixtures";
-import { LEAD_LABEL, type LeadCard } from "./schema";
-import type { WebProvider } from "./web";
+import { LEAD_LABEL } from "./schema";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Json = any;
 
+type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
+const stubFetch = (fetch: FetchLike) => vi.stubGlobal("fetch", fetch);
+afterEach(() => vi.unstubAllGlobals());
+
 const SECRET = "sk-test-SECRET-0123456789";
 
 type Card = Pick<LeadCard, "key" | "name" | "tier" | "claims" | "unknowns">;
+
+/** A scripted model: replies come from a list or a function; nothing leaves the process. */
+class FakeChatModel implements ChatModel {
+  readonly requests: CompleteRequest[] = [];
+  constructor(
+    private readonly script:
+      CompleteResult[] | ((req: CompleteRequest, n: number) => CompleteResult),
+  ) {}
+  async complete(req: CompleteRequest): Promise<CompleteResult> {
+    const n = this.requests.push(structuredClone(req)) - 1;
+    if (typeof this.script === "function") return this.script(req, n);
+    return this.script[Math.min(n, this.script.length - 1)]!;
+  }
+}
 
 /** The cards of the most recent search_leads tool result in a request. */
 function lastCards(req: CompleteRequest): Card[] {
@@ -130,39 +147,26 @@ describe("runAgent", () => {
     expect(r.answer.label).toBe(LEAD_LABEL);
   });
 
-  it("rejects an answer that cites an invented web page, accepts one a tool returned", async () => {
-    const page = { url: "https://example.org/about", title: "About", accessed: "2026-10-18" };
-    const web: WebProvider = {
-      id: "test",
-      lookup: async () => ({ state: "found", pages: [page] }),
-    };
-    const withWeb = (url: string) =>
-      new FakeChatModel((req, n) => {
-        if (n === 0) return { toolCalls: [call("1", "search_leads", { text: "drone" })] };
-        if (n === 1)
-          return {
-            toolCalls: [
-              call("2", "web_lookup", { name: "Northern Drone Works", question: "founded?" }),
-            ],
-          };
-        const cards = lastCards(req).slice(0, 1);
-        cards[0]!.claims = [
-          ...cards[0]!.claims,
+  it("rejects an answer that cites an invented web page", async () => {
+    const model = new FakeChatModel((req, n) => {
+      if (n === 0) return { toolCalls: [call("1", "search_leads", { text: "drone" })] };
+      const args = { name: "Northern Drone Works", question: "founded?" };
+      if (n === 1) return { toolCalls: [call("2", "web_lookup", args)] };
+      const cards = lastCards(req).slice(0, 1);
+      cards[0]!.claims.push({
+        text: "Founded in 2019",
+        sources: [
           {
-            text: "Founded in 2019",
-            sources: [{ kind: "web", url, title: "About", accessed: "2026-10-18" }],
+            kind: "web",
+            url: "https://invented.example/x",
+            title: "About",
+            accessed: "2026-10-18",
           },
-        ];
-        return { text: answerJson(cards) };
+        ],
       });
-    const ok = await runAgent({ model: withWeb(page.url), question: "q", store: store(), web });
-    expect(ok.source).toBe("model");
-    const bad = await runAgent({
-      model: withWeb("https://invented.example/x"),
-      question: "q",
-      store: store(),
-      web,
+      return { text: answerJson(cards) };
     });
+    const bad = await runAgent({ model, question: "q", store: store() });
     expect(bad.source).toBe("fallback");
     expect(bad.note).toMatch(/not returned by any tool/);
   });
@@ -171,31 +175,16 @@ describe("runAgent", () => {
     const model = new FakeChatModel(() => ({
       toolCalls: [call("x", "search_leads", { text: "drone" })],
     }));
-    const r = await runAgent({ model, question: "q", store: store(), limits: { maxToolSteps: 2 } });
+    const r = await runAgent({ model, question: "q", store: store() });
     expect(r.source).toBe("fallback");
     expect(r.note).toMatch(/kept calling tools/);
-    expect(r.toolSteps).toBe(2);
+    expect(r.toolSteps).toBe(8);
     expect(model.requests.at(-1)!.tools).toEqual([]);
-  });
-
-  it("stops at the request cap", async () => {
-    const model = new FakeChatModel(() => ({
-      toolCalls: [call("x", "search_leads", { text: "drone" })],
-    }));
-    const r = await runAgent({
-      model,
-      question: "q",
-      store: store(),
-      limits: { maxRequests: 2, maxToolSteps: 8 },
-    });
-    expect(r.source).toBe("fallback");
-    expect(r.requests).toBe(2);
-    expect(r.note).toMatch(/request cap/);
   });
 
   it("passes the output-token limit to the model", async () => {
     const model = new FakeChatModel([{ text: answerJson([]) }]);
-    await runAgent({ model, question: "q", store: store(), limits: { maxOutputTokens: 777 } });
+    await runAgent({ model, question: "q", store: store(), maxOutputTokens: 777 });
     expect(model.requests[0]!.maxOutputTokens).toBe(777);
   });
 
@@ -217,18 +206,11 @@ describe("runAgent", () => {
 });
 
 describe("keys never leak", () => {
-  const keyless = () => (_: string, __: Record<string, string>) => undefined;
-
-  it("redact strips a secret from any text", () => {
-    expect(redact(`bad ${SECRET} here`, [SECRET])).toBe("bad [key] here");
-  });
-
   it("a missing key is a clear error that names the variable, not a value", async () => {
     const m = openaiCompatible({
       baseUrl: "https://example.invalid/v1",
       model: "m",
       keyEnv: "CANDEF_TEST_NO_KEY",
-      resolve: keyless(),
     });
     await expect(
       m.complete({ system: "s", messages: [], tools: [], maxOutputTokens: 10 }),
@@ -244,29 +226,29 @@ describe("keys never leak", () => {
       throw new Error(`connect failed with ${SECRET}`);
     };
     for (const fetch of [echo, boom]) {
+      stubFetch(fetch);
       const m = openaiCompatible({
         baseUrl: "https://example.invalid/v1",
         model: "m",
         keyEnv: "K",
-        resolve: () => SECRET,
-        fetch,
+        keysFile: { K: SECRET },
       });
       const err = await m
         .complete({ system: "s", messages: [], tools: [], maxOutputTokens: 10 })
         .catch((e: Error) => e);
       expect((err as Error).message).not.toContain(SECRET);
       expect((err as Error).message).toMatch(/provider|request/);
+      expect((err as Error).message).toContain("[key]");
     }
   });
 
   it("the agent's fallback note does not contain the key", async () => {
-    const fetch: FetchLike = async () => new Response(`bad key ${SECRET}`, { status: 401 });
+    stubFetch(async () => new Response(`bad key ${SECRET}`, { status: 401 }));
     const m = openaiCompatible({
       baseUrl: "https://example.invalid/v1",
       model: "m",
       keyEnv: "K",
-      resolve: () => SECRET,
-      fetch,
+      keysFile: { K: SECRET },
     });
     const r = await runAgent({ model: m, question: "drone", store: store() });
     expect(r.source).toBe("fallback");
@@ -302,7 +284,7 @@ describe("adapters (fake fetch)", () => {
 
   it("openai-compatible: request shape, tool call parsing and malformed arguments", async () => {
     let seen: { url: string; headers: Record<string, string>; body: Json } | null = null;
-    const fetch: FetchLike = async (url, init) => {
+    stubFetch(async (url, init) => {
       seen = {
         url,
         headers: init.headers as Record<string, string>,
@@ -321,13 +303,12 @@ describe("adapters (fake fetch)", () => {
           },
         ],
       });
-    };
+    });
     const m = openaiCompatible({
       baseUrl: "https://example.invalid/v1/",
       model: "m1",
       keyEnv: "K",
-      resolve: () => SECRET,
-      fetch,
+      keysFile: { K: SECRET },
     });
     const res = (await m.complete({
       system: "SYS",
@@ -347,14 +328,12 @@ describe("adapters (fake fetch)", () => {
   });
 
   it("openai-compatible: a plain text reply", async () => {
-    const fetch: FetchLike = async () =>
-      Response.json({ choices: [{ message: { content: "hello" } }] });
+    stubFetch(async () => Response.json({ choices: [{ message: { content: "hello" } }] }));
     const m = openaiCompatible({
       baseUrl: "https://example.invalid/v1",
       model: "m",
       keyEnv: "K",
-      resolve: () => SECRET,
-      fetch,
+      keysFile: { K: SECRET },
     });
     expect(await m.complete({ system: "s", messages: [], tools: [], maxOutputTokens: 5 })).toEqual({
       text: "hello",
@@ -363,7 +342,7 @@ describe("adapters (fake fetch)", () => {
 
   it("anthropic: request shape (tool results merged into one user turn) and tool_use parsing", async () => {
     let seen: { url: string; headers: Record<string, string>; body: Json } | null = null;
-    const fetch: FetchLike = async (url, init) => {
+    stubFetch(async (url, init) => {
       seen = {
         url,
         headers: init.headers as Record<string, string>,
@@ -375,8 +354,8 @@ describe("adapters (fake fetch)", () => {
           { type: "tool_use", id: "t1", name: "get_company", input: { key: "k" } },
         ],
       });
-    };
-    const m = anthropic({ model: "claude-x", keyEnv: "K", resolve: () => SECRET, fetch });
+    });
+    const m = anthropic({ model: "claude-x", keyEnv: "K", keysFile: { K: SECRET } });
     const two: CompleteRequest["messages"] = [
       ...history,
       { role: "tool", callId: "c2", name: "get_company", content: "{}" },
@@ -402,6 +381,22 @@ describe("adapters (fake fetch)", () => {
       arguments: { key: "k" },
     });
     expect(res.text).toBe("ok");
+    // An answer without text is left out: the provider refuses a message without content.
+    const empty: CompleteRequest["messages"] = [
+      { role: "user", text: "q" },
+      { role: "assistant", text: "" },
+      { role: "user", text: "again" },
+    ];
+    await m.complete({ system: "SYS", messages: empty, tools, maxOutputTokens: 9 });
+    expect(seen!.body.messages).toEqual([
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "q" },
+          { type: "text", text: "again" },
+        ],
+      },
+    ]);
   });
 });
 
@@ -448,7 +443,7 @@ describe("ask command", () => {
     const root = await setup(true);
     let calls = 0;
     let sawKey = false;
-    const fetch: FetchLike = async (_url, init) => {
+    stubFetch(async (_url, init) => {
       calls++;
       if ((init.headers as Record<string, string>).authorization === `Bearer ${SECRET}`)
         sawKey = true;
@@ -469,16 +464,9 @@ describe("ask command", () => {
       const toolMsg = body.messages.find((m: Json) => m.role === "tool");
       const cards = JSON.parse(toolMsg.content).cards as Card[];
       return Response.json({ choices: [{ message: { content: answerJson(cards.slice(0, 1)) } }] });
-    };
+    });
     const lines: string[] = [];
-    const code = await askCommand(
-      store(),
-      root,
-      "drone firms?",
-      undefined,
-      (s) => lines.push(s),
-      fetch,
-    );
+    const code = await askCommand(store(), root, "drone firms?", undefined, (s) => lines.push(s));
     expect(code).toBe(0);
     expect(sawKey).toBe(true);
     const printed = lines.join("\n");

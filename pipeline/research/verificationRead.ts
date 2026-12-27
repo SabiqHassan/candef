@@ -1,5 +1,5 @@
 /**
- * Verification reads (P-61, docs/VERIFICATION_CLEARANCE.md).
+ * Verification reads (P-61, docs/VERIFICATION.md).
  *
  * For a source whose terms forbid keeping a copy, the page is read once and checked against the
  * key values of the records that cite it. Only these are kept, in research-cache/verification-
@@ -11,7 +11,7 @@
  * A read is bound to the record's content hash: editing the record voids it. Re-reading a page
  * replaces that source's entries for the records it covers.
  *
- * Pure matching lives in tiers/match.ts; this module only fetches, hashes and stores results.
+ * Pure matching lives in check/match.ts; this module only fetches, hashes and stores results.
  */
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -30,42 +30,16 @@ import type { Corpus } from "../../src/domain/schema/corpus";
 import { AuthoringError } from "./authoring";
 import { politeFetch, visibleText } from "./capture";
 import { reviewUnits } from "./decisions";
-import { entityNames, entityInText } from "./clearance/checks";
-import { normalize } from "./tiers/match";
-import { recordParts } from "./tiers/rules";
+import { entityInText, knownNames } from "./check/company";
+import { normalize } from "./check/match";
+import { recordParts, recordsById } from "./check/values";
 
-export interface ReadPart {
-  part: string;
-  kind: string;
-  value: string;
-  found: boolean;
-  offset: number | null;
-}
-export interface ReadRecord {
-  /** The unit hash (decisions.ts) the read applies to; an edit to the record voids it. */
-  hash: string;
-  parts: ReadPart[];
-}
-export interface VerificationReadFile {
-  format: "candef-verification-read";
-  version: 1;
-  sourceId: string;
-  url: string;
-  readAt: string;
-  method: "http" | "file";
-  httpStatus: number | null;
-  rawSha256: string;
-  textSha256: string;
-  /** Length of the normalized text (so a changed page is visible without keeping it). */
-  textLength: number;
-  /** Which of the organization's names the page carries, per organization ID. */
-  entityNamed: Record<string, string | null>;
-  records: Record<string, ReadRecord>;
-}
+/** A stored read. */
+export type VerificationReadFile = Awaited<ReturnType<typeof verificationRead>>;
 
 const sha = (d: Buffer | string) => createHash("sha256").update(d).digest("hex");
 
-export const readsDir = (cacheDir: string) => join(cacheDir, "verification-reads");
+const readsDir = (cacheDir: string) => join(cacheDir, "verification-reads");
 
 /** All verification reads in the cache, by source ID. */
 export function loadReads(cacheDir: string): Map<string, VerificationReadFile> {
@@ -101,12 +75,11 @@ function textOf(bytes: Buffer, type: string): string {
   return /html/.test(type) ? visibleText(raw) : raw;
 }
 
-export interface ReadOptions {
-  cacheDir: string;
-  now?: Date;
-  fetchImpl?: typeof fetch;
-  /** Use this local file (a page the owner saved) instead of fetching; kept nowhere. */
-  file?: { bytes: Buffer; type: string };
+async function fetchPage(url: string, doFetch: typeof fetch) {
+  const { res, bytes, type } = await politeFetch(url, doFetch);
+  if (!res.ok)
+    throw new AuthoringError(`${url} answered HTTP ${res.status}; not read, not worked around`);
+  return { bytes, type, status: res.status };
 }
 
 /**
@@ -116,61 +89,58 @@ export interface ReadOptions {
 export async function verificationRead(
   corpus: Corpus,
   sourceId: string,
-  options: ReadOptions,
-): Promise<VerificationReadFile> {
+  options: {
+    cacheDir: string;
+    fetchImpl?: typeof fetch;
+    /** Use this local file (a page the owner saved) instead of fetching; kept nowhere. */
+    file?: { bytes: Buffer; type: string };
+  },
+) {
   const source = corpus.sources.find((s) => s.id === sourceId);
   if (!source) throw new AuthoringError(`unknown source ${sourceId}`);
-  const now = options.now ?? new Date();
-  let bytes: Buffer;
-  let type: string;
-  let status: number | null = null;
-  if (options.file) {
-    bytes = options.file.bytes;
-    type = options.file.type;
-  } else {
-    const r = await politeFetch(source.url, options.fetchImpl ?? fetch);
-    if (!r.res.ok)
-      throw new AuthoringError(
-        `${source.url} answered HTTP ${r.res.status}; not read, not worked around`,
-      );
-    bytes = r.bytes;
-    type = r.type;
-    status = r.res.status;
-  }
+  const { bytes, type, status } = options.file
+    ? { ...options.file, status: null }
+    : await fetchPage(source.url, options.fetchImpl ?? fetch);
+  const readAt = new Date().toISOString();
   const text = normalize(textOf(bytes, type));
-  const units = new Map(reviewUnits(corpus, now.toISOString().slice(0, 10)).map((u) => [u.id, u]));
-  const records: Record<string, ReadRecord> = {};
-  const orgIds = new Set<string>();
-  for (const unit of units.values()) {
-    if (unit.kind !== "assertion" && unit.kind !== "round") continue;
-    const parts = recordParts(corpus, unit.id);
-    if (typeof parts === "string") continue;
-    const mine = parts.filter((p) => p.sourceIds.includes(sourceId));
-    if (!mine.length) continue;
-    orgIds.add(unit.orgId);
-    records[unit.id] = {
-      hash: unit.hash,
-      parts: mine.map((p) => {
-        const m = p.match(text);
-        return { part: p.part, kind: p.kind, value: p.value, found: m.found, offset: m.offset };
-      }),
-    };
-  }
-  const entityNamed: Record<string, string | null> = {};
-  for (const id of orgIds) entityNamed[id] = entityInText(text, entityNames(corpus, id));
-  const out: VerificationReadFile = {
+  const cited = recordsById(corpus);
+  const units = reviewUnits(corpus, readAt.slice(0, 10)).flatMap(({ id, orgId, hash }) => {
+    const parts = recordParts(cited.get(id)!);
+    const mine = Array.isArray(parts)
+      ? parts.filter((p) => p.evidence.some((e) => e.sourceId === sourceId))
+      : [];
+    const found = mine.map(({ part, kind, value, match }) => ({
+      part,
+      kind,
+      value,
+      ...match(text),
+    }));
+    return found.length ? [{ id, orgId, hash, parts: found }] : [];
+  });
+  const out = {
     format: "candef-verification-read",
     version: 1,
     sourceId,
     url: source.url,
-    readAt: now.toISOString(),
+    readAt,
     method: options.file ? "file" : "http",
     httpStatus: status,
     rawSha256: sha(bytes),
     textSha256: sha(text),
+    /** Length of the normalized text (so a changed page is visible without keeping it). */
     textLength: text.length,
-    entityNamed,
-    records,
+    /** Which of the organization's names the page carries, per organization ID. */
+    entityNamed: Object.fromEntries(
+      [...new Set(units.map((u) => u.orgId))].map((orgId) => [
+        orgId,
+        entityInText(
+          text,
+          knownNames(corpus, orgId).map((n) => n.name),
+        ),
+      ]),
+    ),
+    /** `hash`: the unit hash (decisions.ts) the read applies to; an edit to the record voids it. */
+    records: Object.fromEntries(units.map(({ id, hash, parts }) => [id, { hash, parts }])),
   };
   const dir = readsDir(options.cacheDir);
   mkdirSync(dir, { recursive: true });
@@ -178,41 +148,15 @@ export async function verificationRead(
   return out;
 }
 
-/**
- * Whether the reads cover a record's parts: every key value found in a read of the same record
- * hash. Returns the sources used, or null (and the missing part names) when not all are covered.
- */
-export function coveredByReads(
-  recordId: string,
-  recordHash: string,
+/** The reads of a record's current version that together hold all `parts`; null when one is missing. */
+export function readsHolding(
+  record: { id: string; hash: string },
   parts: { part: string }[],
-  alreadyFound: Set<string>,
   reads: Map<string, VerificationReadFile>,
-): {
-  sources: { sourceId: string; readAt: string; entityNamed: Record<string, string | null> }[];
-  missing: string[];
-} {
-  const used = new Map<
-    string,
-    { sourceId: string; readAt: string; entityNamed: Record<string, string | null> }
-  >();
-  const missing: string[] = [];
-  for (const p of parts) {
-    if (alreadyFound.has(p.part)) continue;
-    let ok = false;
-    for (const r of reads.values()) {
-      const rec = r.records[recordId];
-      if (rec && rec.hash === recordHash && rec.parts.some((x) => x.part === p.part && x.found)) {
-        used.set(r.sourceId, {
-          sourceId: r.sourceId,
-          readAt: r.readAt,
-          entityNamed: r.entityNamed,
-        });
-        ok = true;
-        break;
-      }
-    }
-    if (!ok) missing.push(p.part);
-  }
-  return { sources: [...used.values()], missing };
+): VerificationReadFile[] | null {
+  const current = [...reads.values()].filter((r) => r.records[record.id]?.hash === record.hash);
+  const holding = parts.map(({ part }) =>
+    current.find((r) => r.records[record.id]!.parts.some((x) => x.part === part && x.found)),
+  );
+  return holding.length && holding.every((r) => !!r) ? [...new Set(holding)] : null;
 }

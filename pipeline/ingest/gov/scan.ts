@@ -1,64 +1,23 @@
-import { createReadStream } from "node:fs";
-import { readCsv } from "./csv";
-import { contractLink, grantLink, linkRows } from "./linkage";
-import type { LinkInput, LinkDecision } from "./linkage";
-import { matchRecipient, countMagnitude } from "./match";
-import type { Recipient, RecipientIndex } from "./match";
-import { contractWarnings, grantWarnings, grantForeignCurrency } from "./group";
-import type { MatchedRow } from "./group";
-import { recordMatch } from "./report";
-import type { MatchReport } from "./report";
-import { toContractRow, toGrantRow, validateHeader } from "./tbs";
-import type { ContractRow, GrantRow } from "./tbs";
+import { readCheckedColumns } from "./csv";
+import { foreignCurrency, rowWarnings, type MatchedRow } from "./group";
+import { agreementKeys, linkInput, linkRows, recipientOf, type LinkInput } from "./linkage";
+import { compare } from "./locators";
+import { countMagnitude, matchRecipient, type RecipientIndex } from "./match";
+import { recordMatch, type MatchReport } from "./report";
+import { isIndividual, referenceColumn, sourceColumns, toRow, validateHeader } from "./tbs";
+import type { ContractRow, DatasetKind, GrantRow, Row } from "./tbs";
 
 export interface TbsFile {
-  kind: "contracts" | "grants";
+  kind: DatasetKind;
   path: string;
 }
-type Retained =
-  | { kind: "contracts"; row: ContractRow; input: LinkInput; counted: boolean }
-  | { kind: "grants"; row: GrantRow; input: LinkInput; counted: boolean };
-async function* records(file: TbsFile) {
-  let headerSeen = false;
-  for await (const record of readCsv(createReadStream(file.path), (h) => {
-    validateHeader(file.kind, h);
-    headerSeen = true;
-  }))
-    yield record;
-  if (!headerSeen) validateHeader(file.kind, []);
+interface Retained {
+  row: Row;
+  input: LinkInput;
+  counted: boolean;
 }
-function recipient(kind: TbsFile["kind"], r: Record<string, string>): Recipient {
-  return kind === "contracts"
-    ? { names: [r.vendor_name ?? ""], postal: r.vendor_postal_code ?? null, businessNumber: null }
-    : {
-        names: [r.recipient_legal_name ?? "", r.recipient_operating_name ?? ""].filter(Boolean),
-        postal: r.recipient_postal_code ?? null,
-        businessNumber: r.recipient_business_number ?? null,
-      };
-}
-function retain(kind: TbsFile["kind"], raw: Record<string, string>, counted: boolean): Retained {
-  if (kind === "contracts") {
-    const row = toContractRow(raw);
-    return { kind, row, input: contractLink(row), counted };
-  }
-  const row = toGrantRow(raw);
-  return { kind, row, input: grantLink(row), counted };
-}
-function rawKeys(kind: TbsFile["kind"], r: Record<string, string>): string[] {
-  const department =
-    (r.owner_org ?? "").trim() || (kind === "contracts" ? (r.buyer_name ?? "").trim() : "");
-  if (!department) return [];
-  return kind === "contracts"
-    ? r.procurement_id?.trim()
-      ? [JSON.stringify(["contracts", department, r.procurement_id.trim()])]
-      : []
-    : [
-        ["grants-ref", r.ref_number],
-        ["grants-number", r.agreement_number],
-      ].flatMap(([type, id]) =>
-        id?.trim() ? [JSON.stringify([type, department, id.trim()])] : [],
-      );
-}
+const records = ({ kind, path }: TbsFile) =>
+  readCheckedColumns(path, sourceColumns[kind], (headers) => validateHeader(kind, headers));
 
 /** Two streaming passes, retaining only name candidates and collisions on their agreement keys. */
 export async function scanTbs(
@@ -66,76 +25,63 @@ export async function scanTbs(
   index: RecipientIndex,
   report: MatchReport,
   magnitude: Map<string, number>,
-): Promise<{
-  contracts: MatchedRow<ContractRow>[];
-  grants: MatchedRow<GrantRow>[];
-  decisions: LinkDecision[];
-  sourceRows: { rowId: string; cells: Record<string, string> }[];
-}> {
+) {
   const retained: Retained[] = [];
-  const keys = new Set<string>();
   for (const file of files)
     for await (const raw of records(file)) {
-      if (file.kind === "grants" && raw.recipient_type?.trim() === "P") {
+      if (isIndividual(file.kind, raw)) {
         report.rowsRead++;
         report.rowsByDataset.grants++;
         report.skippedIndividualGrants++;
         continue;
       }
-      const rec = recipient(file.kind, raw),
-        match = matchRecipient(rec, index);
-      if (match.candidates.length) {
-        const entry = retain(file.kind, raw, false);
-        retained.push(entry);
-        entry.input.keys.forEach((k) => keys.add(k));
-      } else
-        recordMatch(
-          report,
-          file.kind,
-          (raw[file.kind === "contracts" ? "reference_number" : "ref_number"] ?? "").trim(),
-          rec,
-          match,
-        );
-      if (file.kind === "contracts") report.warnings.push(...contractWarnings(toContractRow(raw)));
-      else {
-        const row = toGrantRow(raw);
-        report.warnings.push(...grantWarnings(row));
-        report.foreignCurrencyRows.push(...grantForeignCurrency(row));
+      const row = toRow[file.kind](raw);
+      const recipient = recipientOf(file.kind, raw);
+      const match = matchRecipient(recipient, index);
+      if (match.candidates.length)
+        retained.push({ row, input: linkInput(file.kind, row), counted: false });
+      else
+        recordMatch(report, file.kind, raw[referenceColumn[file.kind]]!.trim(), recipient, match);
+      report.warnings.push(...rowWarnings(row));
+      if ("ref_number" in row) {
+        report.foreignCurrencyRows.push(...foreignCurrency(row));
         if (row.agreement_type === "O") report.skippedOtherGrants++;
       }
     }
   // Inspect unknown names sharing selected keys, including earlier rows. They can veto but never acquire a company.
+  const keys = new Set(retained.flatMap((r) => r.input.keys));
   if (keys.size)
     for (const file of files)
       for await (const raw of records(file)) {
-        if (file.kind === "grants" && raw.recipient_type?.trim() === "P") continue;
-        if (!rawKeys(file.kind, raw).some((k) => keys.has(k))) continue;
-        if (matchRecipient(recipient(file.kind, raw), index).candidates.length) continue;
-        retained.push(retain(file.kind, raw, true));
+        if (isIndividual(file.kind, raw)) continue;
+        if (!agreementKeys(file.kind, raw).some((key) => keys.has(key))) continue;
+        if (matchRecipient(recipientOf(file.kind, raw), index).candidates.length) continue;
+        const row = toRow[file.kind](raw);
+        retained.push({ row, input: linkInput(file.kind, row), counted: true });
       }
   const decisions = linkRows(
     retained.map((r) => r.input),
     index,
   );
   const byRow = new Map(decisions.map((d) => [d.rowId, d]));
-  const contracts: MatchedRow<ContractRow>[] = [],
-    grants: MatchedRow<GrantRow>[] = [];
-  for (const entry of retained) {
-    const match = byRow.get(entry.input.rowId)!;
-    if (!entry.counted) {
-      recordMatch(report, entry.kind, entry.input.reference, entry.input.recipient, match);
+  const contracts: MatchedRow<ContractRow>[] = [];
+  const grants: MatchedRow<GrantRow>[] = [];
+  for (const { row, input, counted } of retained) {
+    const match = byRow.get(input.rowId)!;
+    if (!counted) {
+      recordMatch(report, input.dataset, input.reference, input.recipient, match);
       countMagnitude(match, magnitude);
     }
     if (match.status !== "confirmed") continue;
-    if (entry.kind === "contracts") contracts.push({ row: entry.row, match });
-    else grants.push({ row: entry.row, match });
+    if ("ref_number" in row) grants.push({ row, match });
+    else contracts.push({ row, match });
   }
   return {
     contracts,
     grants,
     decisions,
     sourceRows: retained
-      .map((e) => ({ rowId: e.input.rowId, cells: e.row.sourceCells! }))
-      .sort((a, b) => (a.rowId < b.rowId ? -1 : a.rowId > b.rowId ? 1 : 0)),
+      .map(({ row, input }) => ({ rowId: input.rowId, cells: row.sourceCells! }))
+      .sort((a, b) => compare(a.rowId, b.rowId)),
   };
 }

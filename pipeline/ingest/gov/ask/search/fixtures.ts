@@ -1,9 +1,10 @@
 // Fictional companies for the search tests. Never real data.
 import { buildLeadRow, type TriageInfo } from "../leadIndex";
-import type { CompanyProfile, ProfileLine } from "../profiles";
+import type { LeadLine } from "../../../../../src/domain/leads/search";
+import { rowTotals, type CompanyProfile } from "../profiles";
 import { LeadStore, type SearchDoc } from "./index";
 
-export const line = (o: Partial<ProfileLine>): ProfileLine => ({
+export const line = (o: Partial<LeadLine>): LeadLine => ({
   kind: "grant",
   date: "2024-05-01",
   department: "National Research Council Canada",
@@ -15,7 +16,7 @@ export const line = (o: Partial<ProfileLine>): ProfileLine => ({
   ref: "G-1#0",
   ...o,
 });
-export const contract = (o: Partial<ProfileLine>): ProfileLine =>
+export const contract = (o: Partial<LeadLine>): LeadLine =>
   line({
     kind: "contract",
     department: "National Defence",
@@ -30,13 +31,10 @@ export const contract = (o: Partial<ProfileLine>): ProfileLine =>
 export function company(
   key: string,
   name: string,
-  lines: ProfileLine[],
+  lines: LeadLine[],
   o: Partial<CompanyProfile> = {},
   verdict: TriageInfo["verdict"] = "yes",
 ): SearchDoc {
-  const grants = lines.filter((l) => l.kind === "grant");
-  const contracts = lines.filter((l) => l.kind === "contract");
-  const dates = lines.map((l) => l.date).sort();
   const p: CompanyProfile = {
     key,
     name,
@@ -45,15 +43,7 @@ export function company(
     cities: ["Halifax"],
     provinces: ["NS"],
     areas: [],
-    grantCount: grants.length,
-    contractCount: contracts.length,
-    grantValue: grants.reduce((s, l) => s + l.value, 0),
-    contractValue: contracts.reduce((s, l) => s + l.value, 0),
-    dndContractValue: contracts
-      .filter((l) => l.ownerOrg === "dnd-mdn")
-      .reduce((s, l) => s + l.value, 0),
-    firstDate: dates[0] ?? null,
-    lastDate: dates.at(-1) ?? null,
+    ...rowTotals(lines),
     lines,
     ...o,
   };
@@ -61,14 +51,16 @@ export function company(
     p,
     { verdict, reason: "reason text", judge: "manual", status: "in" },
     undefined,
-    {
-      profileOffset: 0,
-      profileLength: 0,
-    },
+    { profileOffset: 0, profileLength: 0 },
   );
   return { ...row, lines };
 }
 
+const SPACE = {
+  programme: "Space Technology Development",
+  department: "Canadian Space Agency",
+  ownerOrg: "csa-asc",
+};
 export const fixtures = (): SearchDoc[] => [
   company("k-drone", "Northern Drone Works", [
     line({
@@ -91,19 +83,15 @@ export const fixtures = (): SearchDoc[] => [
     "Aurora Orbit Inc",
     [
       line({
+        ...SPACE,
         title: "Satellite imaging payload",
-        programme: "Space Technology Development",
-        department: "Canadian Space Agency",
-        ownerOrg: "csa-asc",
         date: "2019-01-01",
         ref: "G-12#0",
         value: 200_000,
       }),
       line({
+        ...SPACE,
         title: "Orbit software",
-        programme: "Space Technology Development",
-        department: "Canadian Space Agency",
-        ownerOrg: "csa-asc",
         date: "2021-01-01",
         ref: "G-13#0",
       }),
@@ -126,4 +114,6 @@ export const fixtures = (): SearchDoc[] => [
   company("k-no", "Sleepy Bakery", [line({ title: "Oven upgrade", ref: "G-15#0" })], {}, "no"),
 ];
 
-export const store = () => LeadStore.fromDocs(fixtures());
+export const storeOf = (docs: SearchDoc[]) =>
+  new LeadStore(null, new Map(docs.map((d) => [d.key, d])));
+export const store = () => storeOf(fixtures());

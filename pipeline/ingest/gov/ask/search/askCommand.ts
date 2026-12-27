@@ -6,11 +6,12 @@
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { modelFromConfig, NoKeyError, runAgent, SearchProviders, type FetchLike } from "./agent";
+import { parseKeysFile } from "../pool";
+import { anthropic, NoKeyError, openaiCompatible, runAgent, SearchProviders } from "./agent";
 import { answerMd } from "./card";
 import type { LeadStore } from "./index";
 
-export const EXAMPLE_CONFIG = {
+const EXAMPLE_CONFIG = {
   default: "claude",
   providers: [
     { name: "claude", kind: "anthropic", model: "claude-haiku-5-5", keyEnv: "ANTHROPIC_API_KEY" },
@@ -24,44 +25,50 @@ export const EXAMPLE_CONFIG = {
   ],
 };
 
+/** The provider file, and a function that puts a question to its default provider; null when there is no file. */
+export async function readProviders(store: LeadStore, root: string, configPath?: string) {
+  const dir = join(root, "research-cache", "grant-ask");
+  const file = configPath ? resolve(configPath) : join(dir, "search-providers.json");
+  if (!existsSync(file)) return { file, ask: null };
+  const cfg = SearchProviders.parse(JSON.parse(await readFile(file, "utf8")));
+  const keysPath = join(dir, "keys.env");
+  const keysFile = parseKeysFile(existsSync(keysPath) ? await readFile(keysPath, "utf8") : "");
+  const ask = async (question: string, log?: (line: string) => void) => {
+    const p = cfg.default ? cfg.providers.find((x) => x.name === cfg.default) : cfg.providers[0];
+    if (!p) throw new Error("no provider named undefined in the config");
+    const adapter = p.kind === "anthropic" ? anthropic : openaiCompatible;
+    const model = adapter({ ...p, keysFile });
+    return runAgent({ model, question, store, maxOutputTokens: p.maxOutputTokens, log });
+  };
+  return { file, ask };
+}
+
 export async function askCommand(
   store: LeadStore,
   root: string,
   question: string,
   configPath: string | undefined,
   out: (s: string) => void,
-  fetchImpl?: FetchLike,
 ): Promise<number> {
-  const dir = join(root, "research-cache", "grant-ask");
-  const cfgFile = configPath ? resolve(configPath) : join(dir, "search-providers.json");
-  if (!existsSync(cfgFile)) {
+  const { file, ask } = await readProviders(store, root, configPath);
+  if (!ask) {
     out(
-      `API mode needs a provider file at ${cfgFile}. Create it like this (it holds the NAME of the key variable, never the key):\n${JSON.stringify(EXAMPLE_CONFIG, null, 2)}\nThen add the key as described in docs/LEADS_SEARCH.md.`,
+      `API mode needs a provider file at ${file}. Create it like this (it holds the NAME of the key variable, never the key):\n${JSON.stringify(EXAMPLE_CONFIG, null, 2)}\nThen add the key as described in docs/LEADS_SEARCH.md.`,
     );
     return 1;
   }
-  const cfg = SearchProviders.parse(JSON.parse(await readFile(cfgFile, "utf8")));
-  const keysFile = join(dir, "keys.env");
-  const keysText = existsSync(keysFile) ? await readFile(keysFile, "utf8") : "";
-  const { model, maxOutputTokens } = modelFromConfig(cfg, undefined, keysText, fetchImpl);
   try {
-    const r = await runAgent({
-      model,
-      question,
-      store,
-      limits: maxOutputTokens ? { maxOutputTokens } : undefined,
-      log: (l) => out(`  (${l})`),
-    });
+    const r = await ask(question, (line) => out(`  (${line})`));
+    const how =
+      r.source === "model"
+        ? "model answer, citations checked against the stored rows"
+        : `plain search fallback: ${r.note}`;
     out(answerMd(r.answer));
-    out(
-      `\n[${r.source === "model" ? "model answer, citations checked against the stored rows" : `plain search fallback: ${r.note}`}; ${r.requests} model request(s), ${r.toolSteps} tool step(s)]`,
-    );
+    out(`\n[${how}; ${r.requests} model request(s), ${r.toolSteps} tool step(s)]`);
     return r.source === "model" ? 0 : 2;
   } catch (e) {
-    if (e instanceof NoKeyError) {
-      out(e.message);
-      return 1;
-    }
-    throw e;
+    if (!(e instanceof NoKeyError)) throw e;
+    out(e.message);
+    return 1;
   }
 }

@@ -1,8 +1,10 @@
 import { useData } from "../../app/DataContext";
 import { STATE_LABEL, formatAmount } from "../../domain/format";
 import type { FieldState } from "../../domain/schema/snapshot";
-import { Page } from "../../ui/Page";
+import { Columns, plural, TOPIC_LABEL } from "../../ui/facts";
+import { Page, Section } from "../../ui/Page";
 import { StateNote } from "../../ui/provenance";
+import { FEW_LINES } from "../explorer/sceneData";
 import styles from "./methodology.module.css";
 
 /** The one contact address authorized for public display (owner decision P-33). */
@@ -36,6 +38,19 @@ const QUALITY_LABEL: Record<string, string> = {
 export function MethodologyPage() {
   const { snap } = useData();
   const c = snap.coverage;
+  const { otherTransfers } = c.agreements;
+  const stats: [number, string][] = [
+    [c.companiesDiscovered, "companies discovered"],
+    [c.eligibilityDecided, `with an eligibility decision; ${c.inUniverse} are in the universe`],
+    [
+      c.researchedByTopic.financing?.researched ?? 0,
+      "in the universe with financing researched (all topics in the table below)",
+    ],
+    [
+      c.financing.roundsWithResolvedAmount,
+      `of ${c.financing.roundsKnown} verified rounds have a disclosed amount`,
+    ],
+  ];
   return (
     <Page label="Coverage and method" className={styles.page}>
       <h1>Coverage and method</h1>
@@ -47,43 +62,30 @@ export function MethodologyPage() {
         </p>
       )}
 
-      <section className={styles.section}>
-        <h2>What the dataset covers</h2>
-        <p className={styles.note}>
+      <Section title="What the dataset covers">
+        <p className="small">
           Coverage is reported as four separate numbers, never as one percentage: how many companies
           were found, how many have an eligibility decision, which topics were researched, and how
           much researched financing is disclosed.
         </p>
         <ol className={styles.stats} aria-label="Four coverage numbers">
-          <Stat n={1} value={c.companiesDiscovered} label="companies discovered" />
-          <Stat
-            n={2}
-            value={c.eligibilityDecided}
-            label={`with an eligibility decision; ${c.inUniverse} are in the universe`}
-          />
-          <Stat
-            n={3}
-            value={c.researchedByTopic.financing?.researched ?? 0}
-            label="in the universe with financing researched (all topics in the table below)"
-          />
-          <Stat
-            n={4}
-            value={c.financing.roundsWithResolvedAmount}
-            label={`of ${c.financing.roundsKnown} verified rounds have a disclosed amount`}
-          />
+          {stats.map(([value, label], i) => (
+            <li key={label} className={styles.stat}>
+              <span className="muted tiny">{i + 1}</span>
+              <span className="num">{value}</span>
+              <span>{label}</span>
+            </li>
+          ))}
         </ol>
-        <p className={styles.note}>
+        <p className="small">
           Outside the universe: {c.notInUniverse.excluded} excluded, {c.notInUniverse.undecided}{" "}
           without a decision yet, and {c.notInUniverse.awaitingEvidence} included in principle but
           awaiting headquarters or classification evidence. Records: {c.agreements.procurement}{" "}
           procurement contracts, {c.agreements.grants} grants and contributions
-          {c.agreements.otherTransfers
-            ? `, ${c.agreements.otherTransfers} other transfer payment${c.agreements.otherTransfers === 1 ? "" : "s"}`
-            : ""}
-          .
+          {otherTransfers ? `, ${plural(otherTransfers, "other transfer payment")}` : ""}.
         </p>
         {c.quality && Object.keys(c.quality).length > 0 && (
-          <p className={styles.note} data-testid="quality-flags">
+          <p className="small" data-testid="quality-flags">
             Open data-quality flags, each waiting for a human check:{" "}
             {Object.entries(c.quality)
               .map(([check, n]) => `${n} ${QUALITY_LABEL[check] ?? check}`)
@@ -93,23 +95,12 @@ export function MethodologyPage() {
         )}
         <table className={styles.table}>
           <caption>Research completed, by topic, for companies in the universe</caption>
-          <thead>
-            <tr>
-              <th scope="col">Topic</th>
-              <th scope="col">Researched</th>
-              <th scope="col">Not yet researched</th>
-            </tr>
-          </thead>
+          <Columns names={["Topic", "Researched", "Not yet researched"]} />
           <tbody>
             {Object.entries(c.researchedByTopic).map(([topic, v]) => (
               <tr key={topic}>
                 <th scope="row">
-                  {{
-                    identity: "Identity and headquarters",
-                    financing: "Financing",
-                    agreements: "Government relationships",
-                    eligibility: "Eligibility",
-                  }[topic] ?? topic}
+                  {topic in TOPIC_LABEL ? TOPIC_LABEL[topic as keyof typeof TOPIC_LABEL] : topic}
                 </th>
                 <td className="num">{v.researched}</td>
                 <td className="num">{v.notResearched}</td>
@@ -117,17 +108,16 @@ export function MethodologyPage() {
             ))}
           </tbody>
         </table>
-        <p className={styles.note}>
+        <p className="small">
           {c.isPilotSample
             ? "These counts describe the dataset, not the whole Canadian market. A pilot sample is not market coverage."
             : ""}{" "}
           Private-company financing is often undisclosed, so disclosed totals understate actual
           capital raised.
         </p>
-      </section>
+      </Section>
 
-      <section className={styles.section}>
-        <h2>Who is included</h2>
+      <Section title="Who is included">
         <p>
           A company enters the universe only when it has a documented Canadian headquarters and a
           documented reason for a defence-adjacent or dual-use classification. General environmental
@@ -139,10 +129,9 @@ export function MethodologyPage() {
           and labelled. Foreign companies, investors and government bodies appear only as context
           for a documented relationship.
         </p>
-      </section>
+      </Section>
 
-      <section className={styles.section}>
-        <h2>How to read a value</h2>
+      <Section title="How to read a value">
         <dl className={styles.states}>
           {(Object.keys(STATE_LABEL) as FieldState[]).map((s) => (
             <div key={s}>
@@ -160,10 +149,9 @@ export function MethodologyPage() {
           repeating the same announcement count as one source. Anonymously sourced financial figures
           are never published.
         </p>
-      </section>
+      </Section>
 
-      <section className={styles.section}>
-        <h2>Money rules</h2>
+      <Section title="Money rules">
         <ul className={styles.rules}>
           <li>
             Successive closes, extensions or revisions of one round are never added together; the
@@ -187,21 +175,21 @@ export function MethodologyPage() {
             amount stated in the agreement record, not a confirmed payment.
           </li>
         </ul>
-      </section>
+      </Section>
 
-      <section className={styles.section}>
-        <h2>What the network shows</h2>
+      <Section title="What the network shows">
         <p>{snap.graph.layout.distanceMeaning}</p>
         <p>
-          Lines are drawn only for documented relationships. To keep the overview readable, the
-          Capital view starts with investor-to-sector bundles, and the Government view draws
-          procurement contracts of {formatAmount(snap.meta.thresholdCad, "CAD")} or more. Selecting
-          any company or institution shows every documented relationship it has. Smaller contracts
-          are listed in company dossiers.
+          Lines are drawn only for documented relationships, each from an investor or government
+          body to a company. A view with more than {FEW_LINES} relationships starts with lines to
+          sectors instead, to stay readable; zooming in shows the companies. The Government view
+          draws procurement contracts of {formatAmount(snap.meta.thresholdCad, "CAD")} or more;
+          smaller ones are listed in company dossiers. Selecting any company or institution shows
+          every documented relationship it has.
         </p>
-      </section>
+      </Section>
 
-      <section className={styles.section} aria-labelledby="corrections-heading">
+      <section aria-labelledby="corrections-heading">
         <h2 id="corrections-heading">Corrections and takedowns</h2>
         <p>
           If a value is wrong, a source has changed, or you want information about you or your
@@ -212,15 +200,5 @@ export function MethodologyPage() {
         </p>
       </section>
     </Page>
-  );
-}
-
-function Stat({ n, value, label }: { n: number; value: number; label: string }) {
-  return (
-    <li className={styles.stat}>
-      <span className={styles.statN}>{n}</span>
-      <span className="num">{value}</span>
-      <span>{label}</span>
-    </li>
   );
 }
