@@ -1,23 +1,23 @@
 {
-  "builtAt": "2026-11-12T02:52:48.993Z",
-  "snapshot": "snapshot.9602e202cb5658c4.json",
-  "compileMs": 4146,
-  "snapshotBytes": 1579272,
-  "snapshotGzipBytes": 169704,
-  "files": 457,
+  "builtAt": "2026-12-27T01:47:20.562Z",
+  "snapshot": "snapshot.e60be3b3a5b5afbc.json",
+  "compileMs": 2197,
+  "snapshotBytes": 1737423,
+  "snapshotGzipBytes": 185610,
+  "files": 560,
   "records": {
-    "organizations": 209,
-    "sources": 247,
-    "assertions": 716,
-    "rounds": 42,
-    "agreements": 461,
-    "acquisitions": 9,
-    "research": 373,
-    "proposed": 499
+    "organizations": 243,
+    "sources": 316,
+    "assertions": 821,
+    "rounds": 49,
+    "agreements": 507,
+    "acquisitions": 12,
+    "research": 534,
+    "proposed": 598
   },
   "published": {
     "companies": 30,
-    "assertions": 194
+    "assertions": 211
   },
   "d03Triggers": {
     "compileOver60s": false,
